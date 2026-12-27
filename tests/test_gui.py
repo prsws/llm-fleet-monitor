@@ -483,8 +483,8 @@ def record(provider, block, endpoint="192.0.2.5:7999", hostname="studio", **extr
     return rec
 
 
-def down(kind, endpoint, provider="ollama", hostname="box"):
-    return record(provider, None, endpoint, hostname, error={"kind": kind, "detail": "raw detail"})
+def down(kind, endpoint, provider="ollama", hostname="box", error=None):
+    return record(provider, None, endpoint, hostname, error=error or {"kind": kind, "detail": "raw detail"})
 
 
 def envelope(*results, **extra):
@@ -532,6 +532,36 @@ class TestLlamaSwapCard(unittest.TestCase):
     def test_card_survives_missing_extras(self):
         block = dict(swap_block(), version=None, in_flight=None, memory=None, activity=None)
         self.assertIn("Model a", gui.render_cards_fragment(envelope(record("llamaswap", block))))
+
+    def test_every_loaded_model_of_a_slot_gets_a_row(self):
+        block = swap_block("ready", "ready")
+        block["slots"].append({"id": "other", "targets": ["b"], "model": "b", "replacing": None})
+        html = gui.render_cards_fragment(envelope(record("llamaswap", block)))
+        self.assertEqual(html.count('data-state="ready"'), 2)       # b is not repeated under "large"
+        del block["slots"][1]
+        html = gui.render_cards_fragment(envelope(record("llamaswap", block)))
+        self.assertEqual(html.count('data-state="ready"'), 2)
+        self.assertEqual(html.count('<span class="slot-key">large</span>'), 2)
+
+    def test_not_used_yet_is_said_only_when_known(self):
+        block = swap_block()
+        block["activity"]["by_model"]["a"] = {"last_used": None, "tokens_per_second": None}
+        self.assertIn("not used yet", gui.render_cards_fragment(envelope(record("llamaswap", block))))
+        for activity in (None, dict(block["activity"], by_model={})):
+            html = gui.render_cards_fragment(envelope(record("llamaswap", dict(block, activity=activity))))
+            self.assertIn("Model a", html)
+            self.assertNotIn("not used yet", html)
+
+    def test_hours_that_were_not_read_say_so(self):
+        block = swap_block()
+        block["activity"].update(truncated=True, hours=[
+            {"start": "2026-01-02T09:00:00+00:00", "requests": None, "errors": None},
+            {"start": "2026-01-02T10:00:00+00:00", "requests": 1200, "errors": 0},
+            {"start": "2026-01-02T11:00:00+00:00", "requests": 3795, "errors": 2}])
+        html = gui.render_cards_fragment(envelope(record("llamaswap", block)))
+        for text in ("· not counted", "at least 1,200 requests", "· 3,795 requests, 2 failed",
+                     "only the newest 4,995 are counted", "<strong>4,995+</strong>"):
+            self.assertIn(text, html)
 
     def test_model_names_are_escaped(self):
         block = swap_block()
@@ -583,6 +613,12 @@ class TestMachinesAndNotices(unittest.TestCase):
         self.assertEqual(html.count('class="notice bad"'), 1)
         self.assertIn("probably off", html)
 
+    def test_an_http_error_is_shown_as_such(self):
+        def notice(detail):
+            return gui.render_cards_fragment(envelope(down("protocol", "192.0.2.1:1", error={"kind": "protocol", "detail": detail})))
+        self.assertIn("answered with an error. (HTTP 503: Service Unavailable)", notice("HTTP 503: Service Unavailable"))
+        self.assertIn("Check the kind and port. (HTTP 404: &lt;b&gt;)", notice("HTTP 404: <b>"))
+
     def test_skipped_rows_and_failed_sweeps_are_visible(self):
         self.assertIn("line 4: &lt;bad&gt;", gui.render_cards_fragment(envelope(warnings=["line 4: <bad>"])))
         gui.set_sweep_error("CSV missing required column(s): kind")
@@ -600,6 +636,33 @@ class TestRapidMlxCard(unittest.TestCase):
             "models": [{"id": "org/m", "aliases": ["m2"], "context_length": 1000}],
             "activity": {"uptime_s": 90000, "total_requests_processed": 5, "cache": cache, "metal": {"active_memory_gb": 5.19}},
         })))
+
+    def card(self, health, **activity):
+        return gui.render_cards_fragment(envelope(record("rapidmlx", {
+            "health": health, "models": [{"id": "m"}], "activity": activity or None})))
+
+    def test_a_server_that_is_not_ready_does_not_look_ready(self):
+        for health, activity, word in (
+                ("loading", {"state": "idle"}, "loading"), ("blocked", {}, "blocked"),
+                ("healthy", {"state": "error"}, "error"), (None, {"state": "not_loaded"}, "not loaded")):
+            with self.subTest(word=word):
+                html = self.card(health, **activity)
+                self.assertIn(f'<i class="dot busy"></i>&#x2B06; Up, {word}<', html)
+                self.assertIn("<strong>0</strong><small>none loaded", html)
+
+    def test_a_working_server_is_not_flagged(self):
+        # An embeddings-only server says "not_loaded" while it works.
+        for health, state in (("healthy", "idle"), (None, "generating"), ("OK", "idle"), ("healthy", "not_loaded")):
+            with self.subTest(health=health, state=state):
+                html = self.card(health, state=state)
+                self.assertIn('<i class="dot ok"></i>&#x2B06; Up, idle<', html)
+                self.assertIn("1 on studio", html)
+
+    def test_what_the_server_sends_is_escaped(self):
+        bad = "<img src=x onerror=1>"
+        for html in (self.card("healthy", state="idle", num_running=bad), self.card(bad), self.card("healthy", state=bad)):
+            self.assertNotIn("<img src=x", html)
+            self.assertIn("&lt;img src=x", html)
 
     def test_lifetime_evictions_raise_no_alarm(self):
         self.assertNotIn("alarm", self.html())
@@ -642,6 +705,16 @@ class TestServer(unittest.TestCase):
         self.assertEqual(self.get("/fragment/hosts", {"HX-PTag": tag})[::2], (304, b""))
         gui.set_envelope(envelope(record("llamaswap", swap_block("stopped"))))
         self.assertEqual(self.get("/fragment/hosts", {"HX-PTag": tag})[0], 200)
+
+    def test_a_server_error_does_not_replace_the_cards(self):
+        gui.set_envelope(envelope(record("llamaswap", swap_block())))
+        config = re.search(r'name="htmx-config" content="([^"]+)"', self.get("/")[2].decode())[1]
+        self.assertEqual(json.loads(config.replace("&quot;", '"'))["noSwap"], [204, 304, "4xx", "5xx"])
+        with patch.object(gui, "render_cards", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.get("/fragment/hosts")[0], 500)
+            self.assertIn(b"Cards not updating", self.get("/fragment/checked")[2])
+        self.assertEqual(self.get("/fragment/hosts")[0], 200)
+        self.assertNotIn(b"Cards not updating", self.get("/fragment/checked")[2])
 
     def test_page_carries_the_tag_and_needs_nothing_from_the_internet(self):
         _status, _tag, body = self.get("/")

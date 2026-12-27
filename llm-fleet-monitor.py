@@ -26,8 +26,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Set
 from urllib.error import URLError, HTTPError
-from urllib.parse import urlencode, urlunparse
-from urllib.request import Request, urlopen
+from urllib.parse import urlencode, urlsplit, urlunparse
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 
 # ------------------------- Utilities -------------------------
@@ -154,6 +154,20 @@ ALLOWED_PATHS = frozenset({
     "/health", "/v1/status",                            # rapid-mlx
     "/running", "/metrics", "/api/events", "/api/metrics/activity",  # llama-swap
 })
+
+
+class _AllowedRedirects(HTTPRedirectHandler):
+    """Hold redirects to ALLOWED_PATHS too: a server must not be able to send
+    the probe to, say, its own /unload."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urlsplit(newurl).path not in ALLOWED_PATHS:
+            raise HTTPError(req.full_url, code, "redirect to a path this tool does not request", headers, fp)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+# Replaces urllib's function of that name, which follows any redirect.
+urlopen = build_opener(_AllowedRedirects).open
 
 
 def _open(host: str, port: int, path: str, timeout: float, *,
@@ -461,14 +475,24 @@ def _model_key(model_id: str) -> str:
 
 
 def _rapidmlx_health(body: Optional[str]) -> Optional[str]:
-    """The `status` word from /health ("healthy"), or short plain text as is."""
+    """One word from /health: "healthy", or what keeps it from being ready.
+
+    `status` says "healthy" whenever the process runs. Whether it can answer is
+    in `ready` and `state` ("loading", "switching", "blocked", ...), which older
+    builds don't send. Plain text is passed on, shortened.
+    """
     if not body:
         return None
     try:
         obj = json.loads(body)
     except ValueError:
         return _norm(body.strip()[:40])
-    return _norm(obj.get("status")) if isinstance(obj, dict) else None
+    if not isinstance(obj, dict):
+        return None
+    state = _norm(obj.get("state"))
+    if state and state != "ready":
+        return str(state)
+    return "not ready" if obj.get("ready") is False else _norm(obj.get("status"))
 
 
 def probe_rapidmlx(
@@ -636,6 +660,9 @@ def _llamaswap_activity(host: str, port: int, timeout: float, loaded: List[str],
     live requests share, so reads are kept rare: one row per sweep to learn the
     newest ID, and the full window only when that ID moved. `previous` is this
     function's last result for the same endpoint.
+
+    `truncated` means there were more rows than this reads. The oldest hours then
+    have null counts, and the first counted hour may be missing some requests.
     """
     def rows_for(**query: Any) -> Dict[str, Any]:
         return http_get_json(host, port, "/api/metrics/activity", timeout, query=query)
@@ -660,18 +687,26 @@ def _llamaswap_activity(host: str, port: int, timeout: float, loaded: List[str],
             page += 1
         truncated = pages > _ACTIVITY_MAX_PAGES
         hours = {}
+        oldest: Optional[datetime] = None
         grouped: Dict[str, List[Dict[str, Any]]] = {}
         for _id, r in sorted(rows.items(), reverse=True):
             grouped.setdefault(r.get("model") or "?", []).append(r)
             t = _parse_time(r.get("timestamp"))
             if t is None:
                 continue
+            oldest = min(oldest or t, t)
             start = t.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0).isoformat()
             bucket = hours.setdefault(start, {"start": start, "requests": 0, "errors": 0})
             bucket["requests"] += 1
             if (r.get("resp_status_code") or 0) >= 400 or r.get("error_msg"):
                 bucket["errors"] += 1
         by_model = {name: _model_usage(rs) for name, rs in grouped.items()}
+        if truncated and oldest:
+            # Hours before the oldest row read are unknown, not quiet.
+            for i in range(24):
+                hour = first_hour + timedelta(hours=i)
+                if hour + timedelta(hours=1) <= oldest:
+                    hours[hour.isoformat()] = {"start": hour.isoformat(), "requests": None, "errors": None}
 
     # A loaded model may have gone unused for more than a day.
     for name in loaded:
@@ -718,16 +753,29 @@ def probe_llamaswap(
             states = {e["id"]: {"state": "ready"} for e in entries
                       if (e.get("status") or {}).get("value") == "loaded"}
 
+    # Slot targets may name a model by an alias; states only know the real ID.
+    alias_of: Dict[str, str] = {}
+    metas = {e["id"]: ((e.get("meta") or {}).get("llamaswap")) or {} for e in entries}
+    for model_id, meta in metas.items():
+        if meta.get("type") == "alias" and meta.get("modelID"):
+            alias_of[model_id] = meta["modelID"]
+        elif isinstance(meta.get("aliases"), list):
+            alias_of.update({a: model_id for a in meta["aliases"]})
+    for model_id, st in states.items():
+        alias_of.update({a: model_id for a in st.get("aliases") or []})
+
     models: List[Dict[str, Any]] = []
     slots: List[Dict[str, Any]] = []
     for e in entries:
-        meta = ((e.get("meta") or {}).get("llamaswap")) or {}
+        meta = metas[e["id"]]
+        if meta.get("type") in ("alias", "peer", "profile"):
+            continue        # another name for a model, or a model on another machine
         if meta.get("type") == "selector":
             slots.append({
                 "id": e["id"],
                 "name": _norm(e.get("name")),
                 "strategy": _norm(meta.get("strategy")),
-                "targets": list(meta.get("targets") or []),
+                "targets": list(dict.fromkeys(alias_of.get(t, t) for t in meta.get("targets") or [])),
             })
             continue
         st = states.get(e["id"]) or {}
@@ -740,12 +788,25 @@ def probe_llamaswap(
             "loading_progress": st.get("loadingProgress"),
         })
 
+    # Models marked `unlisted` are missing from /v1/models, but use memory too.
+    for model_id, st in states.items():
+        if model_id not in metas and st.get("state") in _ACTIVE_STATES:
+            models.append({
+                "id": model_id,
+                "name": _norm(st.get("name")),
+                "context_length": _norm(st.get("context_length")),
+                "state": st["state"],
+                "ready_since": _norm(st.get("readySince")),
+                "loading_progress": st.get("loadingProgress"),
+            })
+
     state_of = {m["id"]: m["state"] for m in models}
     for slot in slots:
         slot["model"] = next(
             (t for want in _ACTIVE_STATES for t in slot["targets"] if state_of.get(t) == want), None)
         slot["replacing"] = next(
-            (t for t in slot["targets"] if state_of.get(t) == "stopping" and t != slot["model"]), None)
+            (t for t in slot["targets"] if state_of.get(t) == "stopping"), None,
+        ) if state_of.get(slot["model"]) == "starting" else None
 
     version = memory = activity = None
     try:
@@ -795,8 +856,9 @@ def render_llamaswap(rec: Dict[str, Any], verbose: bool) -> List[str]:
         if slot.get("replacing"):
             text += f"  (replacing {slot['replacing']})"
         lines.append(f"{label}{slot['id']:10s} {text}")
-    in_slots = {t for s in slots for t in s.get("targets") or []}
-    extra = [m["id"] for m in models.values() if m["state"] in _ACTIVE_STATES and m["id"] not in in_slots]
+    # A slot can have several models up at once; its line names one.
+    shown = {s.get(k) for s in slots for k in ("model", "replacing")}
+    extra = [m["id"] for m in models.values() if m["state"] in _ACTIVE_STATES and m["id"] not in shown]
     for i, model_id in enumerate(extra):
         lines.append(("  also up    " if i == 0 else "             ") + describe(model_id))
     if not slots and not extra:
@@ -806,8 +868,8 @@ def render_llamaswap(rec: Dict[str, Any], verbose: bool) -> List[str]:
     if d.get("activity"):
         hours = d["activity"].get("hours") or []
         more = "at least " if d["activity"].get("truncated") else ""
-        lines.append(f"  requests   {more}{sum(h['requests'] for h in hours)} in the last 24 h, "
-                     f"{sum(h['errors'] for h in hours)} failed")
+        lines.append(f"  requests   {more}{sum(h['requests'] or 0 for h in hours)} in the last 24 h, "
+                     f"{sum(h['errors'] or 0 for h in hours)} failed")
     mem = d.get("memory")
     if mem:
         gib = 1024 ** 3

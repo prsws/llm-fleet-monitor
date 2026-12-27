@@ -134,9 +134,9 @@ Every record carries all six provider keys (`ollama`, `whisper`, `piper`, `opena
 
 **Schema version 5** (current):
 
-- Adds the `llamaswap` block: `version`, `slots`, `models`, `in_flight`, `memory`, `activity`.
+- Adds the `llamaswap` block: `version`, `slots`, `models`, `in_flight`, `memory`, `activity`. `models` leaves out aliases and models on peers, and includes unlisted models only while they are loaded. If `activity.truncated` is true there were more requests than the probe reads: the oldest `hours` then have `null` counts, and the first counted hour may be incomplete.
 - Adds the top-level `warnings` list (skipped host-list rows) and the `no-route` error kind.
-- `rapidmlx`: a model listed under two names is now one entry with `aliases`; adds `context_length` and `is_embedding`; `health` is now just the status word; `residency` is gone (it was a fixed text, not a reading).
+- `rapidmlx`: a model listed under two names is now one entry with `aliases`; adds `context_length` and `is_embedding`; `health` is now one word, `healthy` or what keeps the server from being ready (such as `loading`); `residency` is gone (it was a fixed text, not a reading).
 
 Version 4 added the `rapidmlx` block. Version 3 added `openai` and the `auth` error kind.
 
@@ -167,7 +167,7 @@ It serves these routes:
 
 How it works: a background thread re-runs the probe every 10 seconds and caches the result in memory; the HTTP handlers only ever read that cache, so a slow or dead host can't hang the page. The browser polls the fragment via HTMX and only repaints when the data actually changes. Nothing is stored: the 24-hour request history is llama-swap's own.
 
-Problems with the host list show on the page too: skipped rows are listed, and if a check fails altogether the page keeps the last good results and says it is not updating.
+Problems with the host list show on the page too: skipped rows are listed, and if a check fails altogether the page keeps the last good results and says it is not updating. A server error doesn't clear an open page either: the cards stay, and the "Checked" line says they are not updating.
 
 ---
 
@@ -179,7 +179,7 @@ Problems with the host list show on the page too: skipped rows are listed, and i
 - **rapid-mlx** adds `/health` and `/v1/status`.
 - **llama-swap** (checked against v266) is queried at `/v1/models`, `/api/events` (only the opening snapshot; `/running` if that fails), `/api/version`, `/metrics` and `/api/metrics/activity`. The history is re-read only after a new request, because llama-swap's database is shared with live traffic. Prompts, request headers, client addresses and model start commands are never kept.
 
-Everything is read-only network probing. The tool never writes to or changes the hosts it monitors. **A GET is not automatically harmless:** llama-swap's `GET /unload` unloads models, and anything under `/upstream/` can start one. The probe therefore refuses any path that is not on its short list (`ALLOWED_PATHS`).
+Everything is read-only network probing. The tool never writes to or changes the hosts it monitors. **A GET is not automatically harmless:** llama-swap's `GET /unload` unloads models, and anything under `/upstream/` can start one. The probe therefore refuses any path that is not on its short list (`ALLOWED_PATHS`), also when a server redirects to it.
 
 To add a provider, add a `kind` and a probe — the one-service-per-row shape stays the same.
 

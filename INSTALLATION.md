@@ -239,7 +239,7 @@ cd /opt/llm-fleet-monitor
 python3 -m unittest
 ```
 
-Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero test count in the output (e.g., "Ran 92 tests").
+Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero test count in the output (e.g., "Ran 109 tests").
 
 ## 17. Troubleshooting
 

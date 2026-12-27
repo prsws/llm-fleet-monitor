@@ -25,7 +25,7 @@ Hard fences — read before editing anything
   MIT) are NOT project code. They are unmodified upstream files, served locally
   on purpose. Never edit or reformat them; to update, replace the whole file.
 - HTTP requests go through `_open()` in the probe, which refuses any path not in
-  `ALLOWED_PATHS`. A GET is not automatically safe: llama-swap's `GET /unload`
+  `ALLOWED_PATHS`, redirects included. A GET is not automatically safe: llama-swap's `GET /unload`
   unloads models and `/upstream/...` can start one; rapid-mlx has mutating
   routes too. Before adding a path, check in the server's source that it only
   reads.
@@ -88,6 +88,8 @@ Key files and entrypoints
   - `render_cards()` returns the page tag with the HTML. The tag covers the
     envelope, warnings, sweep errors and every relative time shown (`Clock`).
     `hx-ptag.js` sends it back, and the server answers 304 if it still matches.
+    Error answers carry no tag, so `noSwap` in the page's htmx config keeps them
+    from replacing the cards; otherwise the next 304 would leave them there.
   - `import_probe_module(path)` loads the probe by file path (the filename
     has hyphens, so normal `import` cannot work — importlib only).
 

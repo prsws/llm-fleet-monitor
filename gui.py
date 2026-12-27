@@ -102,6 +102,11 @@ def get_sweep_error() -> Optional[str]:
         return _sweep_error
 
 
+# True while building the cards fails. Open pages then keep their last good
+# cards, so the "Checked" line has to say that they are old.
+_cards_failing = False
+
+
 def _iso_to_epoch(ts: Any) -> Optional[float]:
     if not isinstance(ts, str):
         return None
@@ -455,9 +460,10 @@ def group_by_machine(results: List[Dict[str, Any]]) -> List[List[Dict[str, Any]]
     return list(groups.values())
 
 
-# --- One function per provider: the short status, and what goes below it ---
+# --- One function per provider: the short status (plain text), its dot (a CSS
+# --- class: ok, idle or busy), and the HTML that goes below it ---
 
-def _ollama_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
+def _ollama_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, str, str]:
     o, slug = rec["ollama"], _slug(rec)
     parts: List[str] = []
     loaded = o.get("loaded") or []
@@ -495,10 +501,10 @@ def _ollama_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
     else:
         parts.append(f'<p id="dl-{slug}" data-count="0"><small>Downloaded models (ls): 0</small></p>')
     status = f"{len(loaded)} loaded" if loaded else "nothing loaded"
-    return status, bool(loaded), "".join(parts)
+    return status, "ok" if loaded else "idle", "".join(parts)
 
 
-def _openai_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
+def _openai_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, str, str]:
     o, slug = rec["openai"], _slug(rec)
     parts: List[str] = []
     models = o.get("models") or []
@@ -511,12 +517,27 @@ def _openai_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
         parts.append("</details>")
     else:
         parts.append(f'<p id="oa-{slug}" data-count="0"><small>Available models (v1): 0</small></p>')
-    return "", True, "".join(parts)
+    return "", "ok", "".join(parts)
 
 
-def _rapidmlx_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
+def _rapidmlx_trouble(d: Dict[str, Any]) -> Optional[str]:
+    """What a rapid-mlx that answers says is keeping it from working, if anything."""
+    health = str(d.get("health") or "").strip()
+    state = str((d.get("activity") or {}).get("state") or "").strip()
+    if health and health.lower() not in ("healthy", "ok", "ready"):
+        return health.replace("_", " ")
+    # An embeddings-only server always reports "not_loaded" here, so that word
+    # counts only if /health didn't answer.
+    if state and state not in ("idle", "generating", "running") and not (state == "not_loaded" and health):
+        return state.replace("_", " ")
+    return None
+
+
+def _rapidmlx_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, str, str]:
     d, slug = rec["rapidmlx"], _slug(rec)
     models = d.get("models") or []
+    trouble = _rapidmlx_trouble(d)
+    dot = "busy" if trouble else "ok" if models else "idle"
     a = d.get("activity") or None
     rows: List[Tuple[str, str]] = []
     for m in models:
@@ -529,11 +550,13 @@ def _rapidmlx_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
     if not a:
         why = html_escape(d.get("activity_unavailable") or "unknown")
         rows.append(("Activity", f'<span class="alarm">unavailable</span> <small>{why}</small>'))
-        return "", bool(models), _facts(rows)
+        return trouble or "", dot, _facts(rows)
 
     delta = a.get("delta") or {}
     running, waiting = a.get("num_running") or 0, a.get("num_waiting") or 0
-    if delta.get("restarted"):
+    if trouble:
+        status = trouble
+    elif delta.get("restarted"):
         status = "just restarted"
     elif running or waiting:
         status = f"{running} running, {waiting} waiting"
@@ -577,7 +600,7 @@ def _rapidmlx_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
                 mrows.append(("also listed as", ", ".join(m["aliases"])))
             extra += _model_table(str(m.get("id") or "?"), mrows)
         extra += "</details>"
-    return status, bool(models), _facts(rows) + extra
+    return status, dot, _facts(rows) + extra
 
 
 def _context(m: Dict[str, Any]) -> Optional[str]:
@@ -587,8 +610,9 @@ def _context(m: Dict[str, Any]) -> Optional[str]:
     return f"{n // 1000 if n % 1000 == 0 else n // 1024}k context"
 
 
-def _slot_row(label: str, model: Optional[Dict[str, Any]], usage: Dict[str, Any], clock: Clock,
+def _slot_row(label: str, model: Optional[Dict[str, Any]], usage: Optional[Dict[str, Any]], clock: Clock,
               slot: Optional[Dict[str, Any]] = None, replacing: Optional[str] = None) -> str:
+    """`usage` is None when llama-swap's log could not be read."""
     key = f'<span class="slot-key">{html_escape(label)}</span>'
     if model is None:
         n = len((slot or {}).get("targets") or [])
@@ -603,10 +627,12 @@ def _slot_row(label: str, model: Optional[Dict[str, Any]], usage: Dict[str, Any]
         ready_for = clock.since(model.get("ready_since"))
         if ready_for:
             notes.append(f"ready for {ready_for}")
-        tps, used = usage.get("tokens_per_second"), usage.get("last_used")
-        ago = clock.since(used)
+        tps, ago = (usage or {}).get("tokens_per_second"), clock.since((usage or {}).get("last_used"))
         side = (f"<span>{tps:.0f} tok/s</span>" if tps else "")
-        side += f"<small>used {ago} ago</small>" if ago else "<small>not used yet</small>"
+        if ago:
+            side += f"<small>used {ago} ago</small>"
+        elif usage is not None:
+            side += "<small>not used yet</small>"
     else:
         if replacing:
             notes = [f"replacing {replacing}"]
@@ -633,26 +659,37 @@ def _hours_chart(slug: str, activity: Dict[str, Any]) -> str:
     hours = activity.get("hours") or []
     if not hours:
         return ""
-    peak = max(h["requests"] for h in hours)
+    # More requests than the probe reads: the oldest hours have no count, and the
+    # first one that does may be incomplete.
+    counted = [h for h in hours if h["requests"] is not None]
+    partial = counted[0] if counted and activity.get("truncated") else None
+    peak = max((h["requests"] for h in counted), default=0)
     bars, rows = [], []
     for h in hours:
+        if h["requests"] is None:
+            tip = f"{_hour_label(h['start'])} · not counted"
+            bars.append(f'<span class="hour" tabindex="0" data-tip="{tip}" aria-label="{tip}"></span>')
+            rows.append(f"<tr><td>{_hour_label(h['start'])}</td><td colspan=\"2\">not counted</td></tr>")
+            continue
+        least = "at least " if h is partial else ""
         failed = f", {h['errors']} failed" if h.get("errors") else ""
-        tip = f"{_hour_label(h['start'])} · {_plural(h['requests'], 'request')}{failed}"
+        tip = f"{_hour_label(h['start'])} · {least}{_plural(h['requests'], 'request')}{failed}"
         height = round(h["requests"] / peak * 100) if peak else 0
         bars.append(f'<span class="hour" tabindex="0" data-tip="{html_escape(tip)}" aria-label="{html_escape(tip)}">'
                     f'<i style="height:{height}%"></i></span>')
         if h["requests"]:
-            rows.append(f"<tr><td>{_hour_label(h['start'])}</td><td>{h['requests']:,}</td><td>{h.get('errors', 0):,}</td></tr>")
+            rows.append(f"<tr><td>{_hour_label(h['start'])}</td><td>{least}{h['requests']:,}</td><td>{h.get('errors', 0):,}</td></tr>")
     table = ("<table><thead><tr><th>Hour</th><th>Requests</th><th>Failed</th></tr></thead>"
              f"<tbody>{''.join(rows)}</tbody></table>") if rows else "<p><small>No requests.</small></p>"
-    return ('<p class="chart-title"><small>Requests per hour, last 24 h</small></p>'
+    newest = f" · only the newest {sum(h['requests'] for h in counted):,} are counted" if partial else ""
+    return (f'<p class="chart-title"><small>Requests per hour, last 24 h{newest}</small></p>'
             f'<div class="chart">{"".join(bars)}</div>'
             f'<div class="chart-axis"><small>{_hour_label(hours[0]["start"])[:5]} yesterday</small>'
             f'<small>busiest hour: {peak:,}</small><small>now</small></div>'
             f'<details id="hr-{slug}"><summary>Hours as a table</summary>{table}</details>')
 
 
-def _llamaswap_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
+def _llamaswap_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, str, str]:
     d, slug = rec["llamaswap"], _slug(rec)
     models = {m["id"]: m for m in d.get("models") or []}
     slots = d.get("slots") or []
@@ -664,16 +701,21 @@ def _llamaswap_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
         return (m.get("name") or m["id"]) if m else model_id
 
     parts = ['<div class="slots">']
-    in_slots = set()
-    for slot in slots:
-        in_slots.update(slot.get("targets") or [])
-        current = models.get(slot.get("model") or "")
-        parts.append(_slot_row(slot["id"], current, usage.get(slot.get("model")) or {}, clock,
-                               slot, name(slot.get("replacing"))))
     active = [m for m in models.values() if m.get("state") in ACTIVE_STATES]
+    in_slots = {t for slot in slots for t in slot.get("targets") or []}
+    shown = {slot.get(k) for slot in slots for k in ("model", "replacing")}
+    for slot in slots:
+        current = models.get(slot.get("model") or "")
+        parts.append(_slot_row(slot["id"], current, usage.get(slot.get("model")), clock,
+                               slot, name(slot.get("replacing"))))
+        # llama-swap can keep several models of one slot up at once.
+        for m in active:
+            if m["id"] in (slot.get("targets") or []) and m["id"] not in shown:
+                shown.add(m["id"])
+                parts.append(_slot_row(slot["id"], m, usage.get(m["id"]), clock))
     for m in active:
-        if m["id"] not in in_slots:
-            parts.append(_slot_row("no slot", m, usage.get(m["id"]) or {}, clock))
+        if m["id"] not in shown:
+            parts.append(_slot_row("no slot", m, usage.get(m["id"]), clock))
     if not slots and not active:
         parts.append("<p><small>No model is loaded.</small></p>")
     parts.append("</div>")
@@ -702,21 +744,21 @@ def _llamaswap_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
 
     n = d.get("in_flight")
     status = "" if n is None else (_plural(n, "request") + " in flight" if n else "idle")
-    return status, any(m["state"] == "ready" for m in active), "".join(parts)
+    return status, "ok" if any(m["state"] == "ready" for m in active) else "idle", "".join(parts)
 
 
-def _whisper_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
+def _whisper_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, str, str]:
     models = rec["whisper"].get("models") or []
     count_langs = sum(len(m.get("languages") or []) for m in models)
     line = f"{len(models)} models across ~{count_langs} langs" if models else ""
-    return "", True, f"<p><small>{line}</small></p>" if line else ""
+    return "", "ok", f"<p><small>{line}</small></p>" if line else ""
 
 
-def _piper_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, bool, str]:
+def _piper_body(rec: Dict[str, Any], clock: Clock) -> Tuple[str, str, str]:
     voices = rec["piper"].get("voices") or []
     langs = {lg for v in voices for lg in (v.get("languages") or []) if isinstance(lg, str) and lg}
     line = f"{len(voices)} voices across {len(langs)} langs" if voices else ""
-    return "", True, f"<p><small>{line}</small></p>" if line else ""
+    return "", "ok", f"<p><small>{line}</small></p>" if line else ""
 
 
 BODIES = {
@@ -748,10 +790,10 @@ def _render_service(rec: Dict[str, Any], group: List[Dict[str, Any]], clock: Clo
                  if icon else ('<span aria-hidden="true">&#x1F500;</span> ' if provider == "llamaswap" else ""))
     body = ""
     if rec.get("reachable"):
-        status, busy = "", True
+        status, dot = "", "ok"
         if provider in BODIES and rec.get(provider):
-            status, busy, body = BODIES[provider](rec, clock)
-        text = f'<i class="dot {"ok" if busy else "idle"}"></i>&#x2B06; Up{", " + status if status else ""}'
+            status, dot, body = BODIES[provider](rec, clock)
+        text = f'<i class="dot {dot}"></i>&#x2B06; Up{", " + html_escape(status) if status else ""}'
     else:
         kind = (rec.get("error") or {}).get("kind")
         text = f'<i class="dot bad"></i><strong>&#x2B07; NO</strong>{" — " + html_escape(kind) if kind else ""}'
@@ -818,7 +860,13 @@ def _render_notices(env: Dict[str, Any], groups: List[List[Dict[str, Any]]], swe
             continue
         for r in down:
             err = r.get("error") or {}
-            hint = _ERROR_HINTS.get(err.get("kind")) or html_escape(err.get("detail") or "Unknown error.")
+            hint, detail = _ERROR_HINTS.get(err.get("kind")), str(err.get("detail") or "")
+            if not hint:
+                hint = html_escape(detail or "Unknown error.")
+            elif err.get("kind") == "protocol" and detail:
+                if detail.startswith("HTTP 5"):
+                    hint = "The service answered with an error."
+                hint += f" ({html_escape(detail)})"
             name = html_escape(KIND_NAMES.get(r.get("provider"), r.get("provider")))
             out.append(_notice("bad", f"&#x2B07; {host} · {name} is not answering",
                                f'{html_escape(r.get("endpoint"))} — {hint}'))
@@ -826,7 +874,7 @@ def _render_notices(env: Dict[str, Any], groups: List[List[Dict[str, Any]]], swe
         for r in group:
             for m in (r.get("llamaswap") or {}).get("models") or []:
                 if m.get("state") == "starting":
-                    where = [s["id"].upper() for s in r["llamaswap"].get("slots") or [] if s.get("model") == m["id"]]
+                    where = [s["id"].upper() for s in r["llamaswap"].get("slots") or [] if m["id"] in (s.get("targets") or [])]
                     title = f'{html_escape(where[0] if where else group[0].get("hostname"))} is loading {html_escape(m.get("name") or m["id"])}'
                     out.append(_notice("busy", f"&#x25D0; {title}", "Requests for it wait until it is ready."))
     warnings = env.get("warnings") or []
@@ -843,7 +891,7 @@ def _ready_models(rec: Dict[str, Any]) -> int:
     if rec.get("ollama"):
         return len(rec["ollama"].get("loaded") or [])
     if rec.get("rapidmlx"):
-        return len(rec["rapidmlx"].get("models") or [])
+        return 0 if _rapidmlx_trouble(rec["rapidmlx"]) else len(rec["rapidmlx"].get("models") or [])
     if rec.get("llamaswap"):
         return sum(m.get("state") == "ready" for m in rec["llamaswap"].get("models") or [])
     return 0    # a plain OpenAI-compatible server doesn't say what is loaded
@@ -871,8 +919,8 @@ def _render_summary(groups: List[List[Dict[str, Any]]]) -> str:
             host = html_escape(r.get("hostname", "?"))
             if d.get("activity"):
                 hours = d["activity"].get("hours") or []
-                failed = sum(h.get("errors", 0) for h in hours)
-                total = f"{sum(h['requests'] for h in hours):,}{'+' if d['activity'].get('truncated') else ''}"
+                failed = sum(h.get("errors") or 0 for h in hours)
+                total = f"{sum(h['requests'] or 0 for h in hours):,}{'+' if d['activity'].get('truncated') else ''}"
                 tiles.append(tile(f"{host} requests, last 24 h", total,
                                   f"<small>{f'{failed:,} failed' if failed else 'none failed'}</small>"))
             if d.get("memory"):
@@ -912,6 +960,8 @@ def render_checked(env: Dict[str, Any]) -> str:
     are not re-sent while nothing changes."""
     epoch = _iso_to_epoch(env.get("probed_at"))
     when = f"Checked {datetime.fromtimestamp(epoch):%H:%M:%S}" if epoch else "Not checked yet"
+    if _cards_failing:
+        return f'<span class="alarm">Cards not updating: server error</span> · {when}'
     return f"{when} · every {REFRESH_SECONDS} s"
 
 
@@ -920,7 +970,12 @@ def render_full_page(env: Dict[str, Any], title: Optional[str] = None) -> str:
     title = html_escape(title or PAGE_TITLE)
     # Keep opened sections open: `open` is the reader's, not the server's, so
     # the morph swap must leave it alone.
-    htmx_config = html_escape(json.dumps({"morphIgnore": ["data-htmx-powered", "open"]}))
+    # Error answers (ours or a proxy's) must not replace the cards: they carry no
+    # new page tag, so the 304s that follow would leave the error on the page.
+    htmx_config = html_escape(json.dumps({
+        "morphIgnore": ["data-htmx-powered", "open"],
+        "noSwap": [204, 304, "4xx", "5xx"],
+    }))
     # Pico.css and HTMX 4 are vendored; the page needs no internet access.
     pico_css = "/pico.min.css"
     htmx_src = (
@@ -986,6 +1041,17 @@ PAGE_TITLE = DEFAULT_TITLE      # --title replaces it at startup
 
 # ------------------------- HTTP -------------------------
 
+def _cards_for_poll() -> Tuple[str, str]:
+    global _cards_failing
+    try:
+        cards = render_cards(get_envelope(), get_sweep_error())
+    except Exception:
+        _cards_failing = True
+        raise
+    _cards_failing = False
+    return cards
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "LLMFleetGUI/1.0"
 
@@ -995,7 +1061,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_html(HTTPStatus.OK, render_full_page(get_envelope()))
             elif self.path == "/fragment/hosts":
                 # hx-ptag.js sends back the tag of what the page already shows.
-                tag, fragment = render_cards(get_envelope(), get_sweep_error())
+                tag, fragment = _cards_for_poll()
                 if self.headers.get("HX-PTag") == tag:
                     self.send_response(HTTPStatus.NOT_MODIFIED)
                     self.send_header("HX-PTag", tag)
