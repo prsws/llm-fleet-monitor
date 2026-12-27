@@ -275,7 +275,7 @@ class TestGuiRendering(unittest.TestCase):
         self.assertIn('data-count="0"', html)
 
     def test_render_cards_fragment_same_hostname_same_provider_no_id_collision(self):
-        # Reproduces the real bug (two macstudio rows in production: native
+        # Reproduces the real bug (two studio rows in production: native
         # llama.cpp on :8000 and Ollama's OpenAI-compat shim on :11434, same
         # hostname, same provider). hostname is user-configurable free text
         # with no uniqueness guarantee, so it must play no part in id
@@ -285,19 +285,19 @@ class TestGuiRendering(unittest.TestCase):
             "probed_at": "now",
             "results": [
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "native llama.cpp",
                     "provider": "openai",
-                    "endpoint": "192.168.10.5:8000",
+                    "endpoint": "192.0.2.10:8000",
                     "reachable": True,
                     "latency_ms": 10,
                     "openai": {"server": "llama.cpp", "models": [{"id": "m1", "owned_by": None}]},
                 },
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "OpenAI-compatible via Ollama",
                     "provider": "openai",
-                    "endpoint": "192.168.10.5:11434",
+                    "endpoint": "192.0.2.10:11434",
                     "reachable": True,
                     "latency_ms": 12,
                     "openai": {"server": "ollama", "models": [{"id": "m2", "owned_by": None}]},
@@ -307,10 +307,10 @@ class TestGuiRendering(unittest.TestCase):
 
         html = gui.render_cards_fragment(env)
 
-        self.assertIn('id="oa-192-168-10-5-8000-openai"', html)
-        self.assertIn('id="oa-192-168-10-5-11434-openai"', html)
-        self.assertIn('id="status-192-168-10-5-8000-openai"', html)
-        self.assertIn('id="status-192-168-10-5-11434-openai"', html)
+        self.assertIn('id="oa-192-0-2-10-8000-openai"', html)
+        self.assertIn('id="oa-192-0-2-10-11434-openai"', html)
+        self.assertIn('id="status-192-0-2-10-8000-openai"', html)
+        self.assertIn('id="status-192-0-2-10-11434-openai"', html)
 
         # General invariant: no id attribute value repeats anywhere in the
         # fragment, for any of the two rows' ld-/dl-/oa-/status- ids.
@@ -318,12 +318,10 @@ class TestGuiRendering(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)), f"duplicate DOM ids: {ids}")
 
     def test_render_cards_fragment_same_endpoint_different_provider_no_id_collision(self):
-        # The OTHER real case found by cross-checking against
-        # example.llm-fleet.csv: Ollama serves its native API and an
+        # The OTHER real case: Ollama serves its native API and an
         # OpenAI-compatible /v1/models shim on the SAME port, so a fleet can
         # legitimately probe the identical host:port as two different
-        # providers (rows 20 + 40 in example.llm-fleet.csv both hit
-        # 192.168.10.5:11434 — one as ollama, one as openai). endpoint alone
+        # providers (one row as ollama, one as openai). endpoint alone
         # would collide here; only status-{slug} is at risk since ld-/dl-/oa-
         # already carry a provider-specific prefix, but provider is folded
         # into the shared slug for all four rather than special-casing one.
@@ -332,19 +330,19 @@ class TestGuiRendering(unittest.TestCase):
             "probed_at": "now",
             "results": [
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "Ollama native API",
                     "provider": "ollama",
-                    "endpoint": "192.168.10.5:11434",
+                    "endpoint": "192.0.2.10:11434",
                     "reachable": True,
                     "latency_ms": 10,
                     "ollama": {"version": "0.31.1", "loaded": [], "downloaded": []},
                 },
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "OpenAI-compatible shim via Ollama, same port",
                     "provider": "openai",
-                    "endpoint": "192.168.10.5:11434",
+                    "endpoint": "192.0.2.10:11434",
                     "reachable": True,
                     "latency_ms": 11,
                     "openai": {"server": "ollama", "models": []},
@@ -354,8 +352,8 @@ class TestGuiRendering(unittest.TestCase):
 
         html = gui.render_cards_fragment(env)
 
-        self.assertIn('id="status-192-168-10-5-11434-ollama"', html)
-        self.assertIn('id="status-192-168-10-5-11434-openai"', html)
+        self.assertIn('id="status-192-0-2-10-11434-ollama"', html)
+        self.assertIn('id="status-192-0-2-10-11434-openai"', html)
 
         ids = re.findall(r'id="([^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)), f"duplicate DOM ids: {ids}")
