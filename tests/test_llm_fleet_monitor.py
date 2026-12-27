@@ -65,6 +65,9 @@ class TestLlmFleetMonitorUtilities(unittest.TestCase):
 
         with self.assertRaises(ValueError):
             monitor.parse_host_port("localhost")
+        for bad in ("http://192.0.2.1:80", "192.0.2.1/x:80", ":80", "a b:80", "h:0", "h:65536", "h:", "h:-1", "h:8_0"):
+            with self.assertRaises(ValueError, msg=bad):
+                monitor.parse_host_port(bad)
 
 
 class TestLlmFleetMonitorCsv(unittest.TestCase):

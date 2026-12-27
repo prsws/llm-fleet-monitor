@@ -9,8 +9,8 @@ LLM Fleet Monitor is a small, dependency-free Python tool for answering one oper
 The deployment described here keeps the monitor isolated in its own LXC, runs the optional dashboard on localhost by default, and uses read-only network probes against Ollama and Wyoming protocol services. No monitored inference host needs an agent, SSH access, or file changes.
 ## 2.Application Summary
 LLM Fleet Monitor ships as two Python scripts:
-* llm-fleet-monitor.py — the command-line probe. It reads a CSV host list, probes all endpoints concurrently, and prints either a readable report or JSON output.
-* gui.py — an optional lightweight web dashboard. It polls the probe every 10 seconds and renders live host cards in a browser.
+* llm-fleet-monitor.py — the command-line probe. It reads a host list (the dashboard's, or a CSV), probes all endpoints concurrently, and prints either a readable report or JSON output.
+* gui.py — an optional lightweight web dashboard. It polls the probe every 10 seconds and renders live host cards in a browser. Its hosts are managed on its own Hosts page and kept in a small SQLite file.
 
 The tool monitors Ollama over its HTTP API, Whisper/Piper speech services over the Wyoming protocol, and llama-swap, rapid-mlx and other OpenAI-compatible runners (e.g., llama.cpp) over HTTP. It reports reachability, versions, loaded Ollama models, GPU versus CPU residency, keep-alive countdowns, downloaded model inventory, and available speech models or voices.
 
@@ -72,7 +72,9 @@ cd /opt/llm-fleet-monitor
 ```
 
 ## 7. Configure the Host List
-The monitor reads a CSV file with one row per service endpoint. The `kind` column says what each one is: `llama-swap`, `ollama`, `openai`, `rapid-mlx`, `whisper` or `piper`.
+**With the dashboard (sections 9 and 10), skip this section:** it starts with an empty list, and you add hosts on its Hosts page. It does not read CSV files.
+
+To use only the command-line probe, write a CSV file with one row per service endpoint. The `kind` column says what each one is: `llama-swap`, `ollama`, `openai`, `rapid-mlx`, `whisper` or `piper`.
 The sort column must not be empty and controls the dashboard's display order (ties are broken by `endpoint`, never `hostname`). Dashboard card element ids are likewise derived from `endpoint` and provider, not `hostname` — `hostname` is a free-text, user-configurable label with no format constraints or uniqueness requirement, and may repeat across rows without causing display collisions (e.g. one physical box probed on multiple ports/providers under the same hostname label).
 ```
 cd /opt/llm-fleet-monitor
@@ -94,10 +96,10 @@ Example CSV:
 
 Lists from before the `kind` column still work, but llama-swap needs `kind`. See README.md.
 
-Keep the real CSV private. It contains internal hostnames, IP addresses, ports, and service roles. Add llm-fleet.csv to .gitignore and commit only sanitized examples.
+Keep the real list private, CSV or database. It contains internal hostnames, IP addresses, ports, and service roles. Both llm-fleet.csv and llm-fleet.db are in .gitignore; commit only sanitized examples.
 
 ## 8. Run the CLI Probe
-Run a one-shot readable report as the dedicated service user.
+Run a one-shot readable report as the dedicated service user. With the dashboard service from section 10, use its list instead: /var/lib/llmfm/llm-fleet.db.
 ```
 sudo -u llmfm python3 llm-fleet-monitor.py llm-fleet.csv
 ```
@@ -114,13 +116,16 @@ Useful probe options:
 Start the dashboard manually for initial testing.
 ```
 cd /opt/llm-fleet-monitor
-sudo -u llmfm python3 gui.py --csv /opt/llm-fleet-monitor/llm-fleet.csv --port 8766
+sudo -u llmfm python3 gui.py --port 8766
 ```
 By default, the dashboard binds to 127.0.0.1:8766 and is reachable only from inside the LXC. The dashboard exposes:
 
 *	/ — full browser page with host cards.
 *	/fragment/hosts — host-card fragment polled by the page.
 *	/status.json — raw JSON envelope.
+*	/hosts — add, change and remove hosts.
+
+This test run keeps its list in /opt/llm-fleet-monitor/llm-fleet.db. The service below uses its own, so hosts added here don't carry over unless you copy that file.
 
 If you need to view the dashboard from another workstation, prefer an SSH tunnel from your client to the LXC rather than exposing the dashboard directly, because the app intentionally ships without authentication.
 ```
@@ -128,13 +133,13 @@ ssh -L 8766:127.0.0.1:8766 root@<lxc-ip>
 ```
 Then open http://127.0.0.1:8766 on your workstation.
 
-_To open the dashboard to your network, add `--host 0.0.0.0`. There is no login, so do this only on a network you trust. `--port` and `--title` change the port and the page heading. None of these need an edit to gui.py._
+_To open the dashboard to your network, add `--host 0.0.0.0`. There is no login, and anyone who can open the page can also change the host list, so do this only on a network you trust. `--port` and `--title` change the port and the page heading. None of these need an edit to gui.py._
 
 
 ## 10. Create a systemd Service for the Dashboard
 Create a service so the dashboard starts automatically when the LXC boots.
 
-gui.py never writes to disk at runtime — the probe result cache lives in memory only, there are no log/state files (journald captures stdout/stderr), and CSV/style/image/htmax assets are opened read-only. The unit below reflects that: `ProtectSystem=strict` mounts the entire filesystem read-only for the service with no `ReadWritePaths=` carved out at all, rather than the more common `full` + an explicit writable app directory. Editing `llm-fleet.csv` (Section 7) is a separate, manual root/sudo shell action outside this service's process tree, so it's unaffected by this sandboxing.
+The host list is the only thing gui.py writes to disk — probe results live in memory only, there are no log files (journald captures stdout/stderr), and the page's assets are opened read-only. The unit below reflects that: `ProtectSystem=strict` mounts the entire filesystem read-only for the service, and `StateDirectory=llmfm` makes systemd create the one writable directory, `/var/lib/llmfm`, owned by the service user. Without that line the service cannot create or change its list. It also keeps the list outside the Git checkout.
 ```
 cat > /etc/systemd/system/llmfm.service <<'EOF'
 [Unit]
@@ -147,7 +152,9 @@ Type=simple
 User=llmfm
 Group=llmfm
 WorkingDirectory=/opt/llm-fleet-monitor
-ExecStart=/usr/bin/python3 /opt/llm-fleet-monitor/gui.py --csv /opt/llm-fleet-monitor/llm-fleet.csv --port 8766
+ExecStart=/usr/bin/python3 /opt/llm-fleet-monitor/gui.py --db /var/lib/llmfm/llm-fleet.db --port 8766
+StateDirectory=llmfm
+StateDirectoryMode=0750
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=true
@@ -175,17 +182,19 @@ If you want a simple scheduled health check, create a wrapper script that exits 
 ```
 cat > /usr/local/bin/llm-fleet-check <<'EOF'
 #!/bin/sh
-exec /usr/bin/python3 /opt/llm-fleet-monitor/llm-fleet-monitor.py /opt/llm-fleet-monitor/llm-fleet.csv --timeout 3 --fail-on-unreachable
+exec /usr/bin/python3 /opt/llm-fleet-monitor/llm-fleet-monitor.py /var/lib/llmfm/llm-fleet.db --timeout 3 --fail-on-unreachable
 EOF
 chmod 755 /usr/local/bin/llm-fleet-check
 ```
+This checks the dashboard's list. Without the dashboard, give it your CSV file instead.
+
 Example cron entry for a five-minute check:
 ```
 */5 * * * * llmfm /usr/local/bin/llm-fleet-check >> /var/log/llm-fleet-check.log 2>&1
 ```
 
 ## 12. Network and Firewall Requirements
-The LXC must be able to initiate outbound TCP connections to every endpoint listed in the CSV. Typical service ports are:
+The LXC must be able to initiate outbound TCP connections to every endpoint in the host list. Typical service ports are:
 * Ollama: TCP 11434, unless customized.
 * Wyoming Whisper: commonly TCP 10300.
 * Wyoming Piper: commonly TCP 10200.
@@ -207,8 +216,9 @@ curl -s http://<your-ip-here>:8080/v1/models
 ## 13. Security Notes
 * Use an unprivileged LXC unless you have a specific host-resource requirement.
 * Do not expose the dashboard to an untrusted network without adding an external authentication and reverse-proxy layer.
-* Keep llm-fleet.csv private because it maps internal inference services.
-* Do not store secrets in the CSV; the current probes do not require credentials.
+* The dashboard has no login: whoever can open it can read and change the host list. It refuses forms sent from other websites, and nothing more.
+* Keep the host list private because it maps internal inference services.
+* Do not store secrets in it; the current probes do not require credentials.
 * Restrict file permissions so only root and the llmfm user can read operational files.
 * Patch the container regularly with apt update and apt full-upgrade.
 
@@ -221,11 +231,18 @@ chown -R llmfm:llmfm /opt/llm-fleet-monitor
 systemctl restart llmfm.service
 systemctl status llmfm.service
 ```
-Before updating, copy or commit any local changes outside the private CSV. Do not overwrite llm-fleet.csv unless you intentionally want to replace the host list.
+Before updating, copy or commit any local changes. The dashboard's list is in /var/lib/llmfm, so updating doesn't touch it; copy /var/lib/llmfm/llm-fleet.db to back it up.
+
+### From 2.0 to 2.1
+The dashboard now keeps its own host list, and `--csv` is gone: with the old unit the service fails with "unrecognized arguments: --csv". Once, after `git pull`:
+
+1. Create the unit again as in section 10 (new `ExecStart`, plus `StateDirectory` and `StateDirectoryMode`), then run `systemctl daemon-reload` and `systemctl restart llmfm.service`.
+2. Open the dashboard. The list is empty: add your hosts under "Manage hosts". Your llm-fleet.csv is neither read nor changed, so you can copy from it.
+3. If you use the cron check, point it at the new list as in section 11. Otherwise it keeps checking the old CSV.
 
 ## 15. Validation Checklist
 * python3 --version reports Python 3.8 or newer.
-* llm-fleet.csv exists, has a header row, and each row has a valid `kind`.
+* The Hosts page lists your services. (Probe only: llm-fleet.csv exists, has a header row, and each row has a valid `kind`.)
 * The CLI probe produces a readable report.
 * --json produces a single JSON envelope with schema_version, probed_at, and results.
 * The dashboard service is active if the optional web UI is enabled.
@@ -239,7 +256,7 @@ cd /opt/llm-fleet-monitor
 python3 -m unittest
 ```
 
-Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero test count in the output (e.g., "Ran 109 tests").
+Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero test count in the output (e.g., "Ran 122 tests").
 
 ## 17. Troubleshooting
 
@@ -247,9 +264,11 @@ Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero tes
 |---|----------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
 |Unable to pull git repo	| Network issues or incorrect SSH key setup.                                                                                             | Ensure the container can reach GitHub over HTTPS and that any required authentication is configured.   |
 |CLI probe crashes with ImportError	| Missing Python packages or incompatible versions.                                                                                      | Review and install missing Python libraries from within the LXC.                                       |
-|CSV rows are skipped	| The `kind` is missing or misspelled	                                                                                              | Fix the row; the warning names it. The dashboard lists skipped rows too.                               |
+|CSV rows are skipped	| The `kind` is missing or misspelled	                                                                                              | Fix the row; the warning names it. The dashboard's Hosts page refuses such entries.                    |
+|Service fails with "unrecognized arguments: --csv"	| The unit is from version 2.0	| See "From 2.0 to 2.1" in section 14. |
+|"cannot open the host list", or saving a host fails	| The service can't write to the list's directory	| Check `StateDirectory=llmfm` and the `--db` path in the unit (section 10). |
 |Ollama endpoint is refused	| Ollama is not listening on the listed host and port	                                                                                   | Verify Ollama is running and reachable from the LXC with curl or nc.                                   |
-|DNS failure	| Container cannot resolve the hostname	                                                                                                 | Check the LXC DNS settings in Proxmox or use a static IP in the CSV.                                   |
+|DNS failure	| Container cannot resolve the hostname	                                                                                                 | Check the LXC DNS settings in Proxmox or use a static IP in the host list.                                   |
 |Dashboard starts but browser looks unstyled	| pico.min.css or style.css is missing next to gui.py	| Restore the files from the repository. No internet access is needed.                      |
 |Dashboard not reachable from another machine	| It binds to localhost by design	| Use an SSH tunnel, or start it with `--host 0.0.0.0` on a trusted network. | 
 |Service fails after update	| Changed path, permissions, or Python script behavior	                                                                                  | Run the CLI manually as llmfm, then review journalctl -u llmfm.service.                  |

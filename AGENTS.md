@@ -8,14 +8,15 @@ Purpose
 Big picture
 - A small probe + dashboard for monitoring local LLM inference services.
 - Two components, pure Python standard library, NO build step, no pip installs:
-  - Probe CLI: `llm-fleet-monitor.py` — reads a CSV of hosts, probes providers
+  - Probe CLI: `llm-fleet-monitor.py` — reads a list of hosts (a CSV, or the
+    GUI's database), probes providers
     concurrently (Ollama over HTTP; Whisper/Piper over the Wyoming TCP
     protocol; llama-swap, rapid-mlx and other OpenAI-compatible runners over
     HTTP), normalizes results into a versioned JSON envelope, renders
     text or JSON.
   - Web GUI: `gui.py` — stdlib `ThreadingHTTPServer`. A background thread
     re-runs the probe every REFRESH_SECONDS and caches the envelope; HTTP
-    handlers only read the cache. Renders server-side HTML fragments swapped
+    handlers only read the cache. The host list is SQLite, edited at `/hosts`. Renders server-side HTML fragments swapped
     by vendored HTMX.
 
 Hard fences — read before editing anything
@@ -40,11 +41,14 @@ Hard fences — read before editing anything
   on real change. Do not "fix" it by adding volatile fields back. That is also
   why the cards show no latency (it is in `/status.json` and the CLI), and why
   the "Checked" line is polled on its own.
-- Nothing is stored on disk. History shown on the page is llama-swap's own.
+- The host list (`llm-fleet.db`) is the only thing stored on disk. History shown on the page is llama-swap's own.
 
 Key files and entrypoints
 - `llm-fleet-monitor.py`
-  - `read_rows(csv_path)` — CSV validation. Required columns:
+  - `make_row(entry)` — the only validation of a host-list entry; CSV, database
+    and the GUI's form all go through it.
+  - `read_rows(path)` — reads a CSV or, told by its header, the GUI's
+    database (read-only). Required CSV columns:
     `sort,hostname,description,endpoint,kind`. `kind` is one of `KINDS`.
     Lists from before schema v5, with one true/false column per provider, must
     keep working (`_FLAG_COLUMNS`); don't add new flag columns. `sort` must be
@@ -63,20 +67,27 @@ Key files and entrypoints
   - `run_probe(rows, ...)` — ThreadPoolExecutor sweep; emits the envelope.
     `schema_version` is set here — read the current value from the code, and
     if you change the envelope shape, bump it and update docs + tests.
-  - `probe_fleet(csv_path, ...)` — import-safe one-call entrypoint (the GUI
+  - `probe_fleet(hosts_path, ...)` — import-safe one-call entrypoint (the GUI
     uses it). Keep it side-effect free.
-  - CLI: `python3 llm-fleet-monitor.py HOSTS_CSV [--timeout N] [--json]
-    [--verbose] [--fail-on-unreachable]` — the CSV is POSITIONAL (only
-    gui.py has a `--csv` flag; do not confuse the two).
+  - CLI: `python3 llm-fleet-monitor.py HOSTS [--timeout N] [--json]
+    [--verbose] [--fail-on-unreachable]` — the list (CSV or database) is
+    POSITIONAL (only gui.py has a `--db` flag; do not confuse the two).
+  - `__version__` is the app's version; `VERSION` in `gui.py` must match (tested).
   - Exit codes are a REPORTER model: 0 = ran and reported, even if hosts are
     down (a down host is a finding, not a failure); 1 only with
     `--fail-on-unreachable`; 2 = the tool itself couldn't run. Preserve this.
 
 - `gui.py`
-  - `python3 gui.py [--csv PATH] [--host ADDR] [--port N] [--title TEXT]
+  - `python3 gui.py [--db PATH] [--host ADDR] [--port N] [--title TEXT]
     [--fixture]` — binds 127.0.0.1:8766 by default. `--fixture` serves `sample.json` instead of
     probing (use it to exercise the server with no live hosts).
-  - Routes: `/` (page), `/fragment/hosts` (polled cards fragment, 304 when
+  - Host list: one `hosts` table (`open_hosts`, `list_hosts`, `save_host`,
+    `delete_host`), created empty if missing. No CSV import or export in 2.1, on
+    purpose. Every change sets `_list_changed`, which wakes the probe thread.
+  - `/hosts` uses plain HTML forms, no htmx, so no refresh can wipe what is being
+    typed. There is no login; `_from_this_site()` refuses forms sent by other
+    websites. Keep that check on every POST.
+  - Routes: `/` (page), `/hosts`, `POST /hosts/save` and `/hosts/delete`, `/fragment/hosts` (polled cards fragment, 304 when
     unchanged), `/fragment/checked`, `/status.json` (raw envelope), static:
     `STATIC_FILES` and `/images/*`.
   - Rendering: server-side HTML strings; every dynamic value goes through
@@ -114,13 +125,13 @@ Conventions
   helpers (note: the CLI and GUI ttl formats intentionally differ slightly).
 - Pico.css variables in `style.css`; the only fixed colors are the few declared
   at its top. Check light and dark.
-- Docs live in `README.md` (public contract: CSV format, flags, exit codes,
+- Docs live in `README.md` (public contract: host list format, flags, exit codes,
   JSON schema) and `INSTALLATION.md` (LXC deployment). If your change alters
   behavior they describe, update them in the same change — doc drift is the
   most common defect in this repo's history.
 
 References
-- CSV rules and flags: `llm-fleet-monitor.py` (read_rows, main), `README.md`
+- Host-list rules and flags: `llm-fleet-monitor.py` (make_row, read_rows, main), `README.md`
 - Provider probes: `llm-fleet-monitor.py` (`probe_*`)
 - GUI swap/ptag behavior: `gui.py` (envelope_ptag, render_cards)
 - Tests: `tests/test_llm_fleet_monitor.py`, `tests/test_gui.py`

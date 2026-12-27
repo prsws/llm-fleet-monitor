@@ -5,12 +5,14 @@ import http.client
 import importlib.util
 import json
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+from urllib.parse import urlencode
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -442,13 +444,26 @@ class TestGuiRendering(unittest.TestCase):
 
         self.assertEqual(result, {"rows": ["row"], "timeout": 1.0})
 
-    def test_main_returns_2_when_csv_missing_without_fixture(self):
+    def test_main_starts_with_an_empty_list_when_there_is_none(self):
         with tempfile.TemporaryDirectory() as tmp:
-            missing = Path(tmp) / "nope.csv"
-            with patch.object(gui, "ThreadingHTTPServer"):
-                code = gui.main(["--csv", str(missing), "--port", "8766"])
+            db = Path(tmp).resolve() / "new.db"
+            with patch.object(gui, "ThreadingHTTPServer"), patch.object(gui, "start_probe_thread"), \
+                    patch.object(gui, "HOSTS_DB", None), patch.object(gui, "PROBE", None):
+                code = gui.main(["--db", str(db), "--port", "0"])
+                self.assertEqual(gui.HOSTS_DB, db)
+            self.assertEqual(gui.list_hosts(db), [])
 
-        self.assertEqual(code, 2)
+        self.assertEqual(code, 0)
+        self.assertEqual(gui.get_envelope()["results"], [])
+        self.assertIsNone(gui.get_sweep_error())
+
+    def test_main_returns_2_when_the_list_cannot_be_opened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            not_a_db = Path(tmp) / "hosts.csv"
+            not_a_db.write_text("sort,hostname,description,endpoint,kind\n" * 5, encoding="utf-8")
+            for path in (not_a_db, Path(tmp) / "missing" / "hosts.db"):
+                with patch.object(gui, "ThreadingHTTPServer"):
+                    self.assertEqual(gui.main(["--db", str(path)]), 2, path)
 
     def test_fixture_mode_loads_empty_envelope_when_fixture_missing(self):
         class FakeServer:
@@ -734,8 +749,144 @@ class TestServer(unittest.TestCase):
             self.assertIn(needed, htmx)
 
     def test_unknown_paths_are_404(self):
-        for path in ("/nope", "/llm-fleet.csv", "/images/../llm-fleet.csv"):
+        for path in ("/nope", "/llm-fleet.csv", "/llm-fleet.db", "/images/../llm-fleet.db"):
             self.assertEqual(self.get(path)[0], 404, path)
+
+
+class TestHostsPage(unittest.TestCase):
+    HOST = {"hostname": "studio", "endpoint": "192.0.2.10:11434", "kind": "ollama", "sort": "10", "description": "Main"}
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.db = Path(tmp.name) / "hosts.db"
+        probe = gui.import_probe_module(gui.PROBE_PATH)
+        for name, value in (("HOSTS_DB", self.db), ("PROBE", probe)):
+            p = patch.object(gui, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        p = patch.object(gui.Handler, "log_message", lambda *a: None)
+        p.start()
+        self.addCleanup(p.stop)
+        self.srv = gui.ThreadingHTTPServer(("127.0.0.1", 0), gui.Handler)
+        # A short poll, because every test here stops its own server.
+        threading.Thread(target=self.srv.serve_forever, args=(0.01,), daemon=True).start()
+        self.addCleanup(self.srv.server_close)
+        self.addCleanup(self.srv.shutdown)
+        gui._list_changed.clear()
+
+    def request(self, method, path, fields=None, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
+        try:
+            conn.request(method, path, urlencode(fields) if fields is not None else None, headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.getheader("Location"), resp.read().decode("utf-8")
+        finally:
+            conn.close()
+
+    def save(self, headers=None, **changes):
+        return self.request("POST", "/hosts/save", {**self.HOST, **changes}, headers)
+
+    def test_add_edit_and_delete(self):
+        self.assertIn("The list is empty", self.request("GET", "/hosts")[2])
+        self.assertEqual(self.save()[:2], (303, "/hosts"))
+        self.assertTrue(gui._list_changed.is_set())
+        host = gui.list_hosts(self.db)[0]
+        self.assertEqual({k: str(host[k]) for k in self.HOST}, self.HOST)
+
+        page = self.request("GET", f"/hosts?edit={host['id']}")[2]
+        self.assertIn("Edit host", page)
+        self.assertIn('value="192.0.2.10:11434"', page)
+        self.assertEqual(self.save(id=host["id"], hostname="renamed", kind="llama-swap")[0], 303)
+        changed = gui.list_hosts(self.db)
+        self.assertEqual([(h["id"], h["hostname"], h["kind"]) for h in changed], [(host["id"], "renamed", "llamaswap")])
+
+        self.assertEqual(self.request("POST", "/hosts/delete", {"id": host["id"]})[:2], (303, "/hosts"))
+        self.assertEqual(gui.list_hosts(self.db), [])
+
+    def test_bad_entries_are_refused_and_keep_what_was_typed(self):
+        for field, value, message in (
+                ("endpoint", "http://192.0.2.10:11434", "use host:port only"),
+                ("endpoint", "192.0.2.10", "missing port"),
+                ("endpoint", "192.0.2.10:99999", "from 1 to 65535"),
+                ("hostname", " ", "missing hostname"),
+                ("kind", "", "no kind given"),
+                ("sort", "first", "bad sort value"),
+                ("sort", "9" * 30, "too large")):
+            status, _loc, page = self.save(**{"description": "typed text", field: value})
+            self.assertEqual(status, 400, value)
+            self.assertIn(message, page)
+            self.assertIn('value="typed text"', page)
+        self.assertEqual(gui.list_hosts(self.db), [])
+
+    def test_one_service_cannot_be_listed_twice(self):
+        self.save(endpoint="studio.example:11434")
+        status, _loc, page = self.save(endpoint="Studio.example:11434")
+        self.assertEqual(status, 400)
+        self.assertIn("already in the list as Ollama", page)
+        # Another kind on the same port is fine: Ollama also speaks the OpenAI API.
+        self.assertEqual(self.save(endpoint="studio.example:11434", kind="openai")[0], 303)
+
+    def test_a_host_that_is_gone_is_reported(self):
+        self.assertEqual(self.request("GET", "/hosts?edit=7")[0], 404)
+        for host_id in ("7", "x", "9" * 40):
+            status, _loc, page = self.save(id=host_id)
+            self.assertEqual(status, 400, host_id)
+            self.assertIn("no longer in the list", page)
+
+    def test_forms_from_other_sites_are_refused(self):
+        here = f"127.0.0.1:{self.srv.server_address[1]}"
+        for headers in ({"Origin": "http://evil.example"}, {"Origin": "null"},
+                        {"Sec-Fetch-Site": "cross-site"}, {"Sec-Fetch-Site": "same-site", "Origin": f"http://{here}"}):
+            self.assertEqual(self.save(headers)[0], 403, headers)
+        self.assertEqual(gui.list_hosts(self.db), [])
+        self.assertEqual(self.save({"Origin": f"http://{here}"})[0], 303)
+
+    def test_bad_posts(self):
+        self.assertEqual(self.request("POST", "/nope", {})[0], 404)
+        self.assertEqual(self.save(description="x" * gui.MAX_FORM_BYTES)[0], 400)
+        self.assertEqual(self.request("GET", "/hosts/delete?id=1")[0], 404)
+
+    def test_entries_are_escaped(self):
+        evil = "\"><script>alert(1)</script>'"
+        self.save(hostname=evil, description=evil)
+        host = gui.list_hosts(self.db)[0]
+        self.assertNotIn("<script", self.request("GET", f"/hosts?edit={host['id']}")[2])
+        self.assertNotIn("<script", self.save(hostname=evil, endpoint=evil)[2])
+
+    def test_a_list_that_cannot_be_written_says_so(self):
+        self.save()
+        with patch.object(gui, "save_host", side_effect=sqlite3.OperationalError("attempt to write a readonly database")):
+            status, _loc, page = self.save(hostname="other")
+        self.assertEqual(status, 400)
+        self.assertIn("readonly database", page)
+
+    def test_a_changed_list_is_checked_at_once(self):
+        swept, stop = threading.Semaphore(0), threading.Event()
+        self.addCleanup(stop.set)
+        with patch.object(gui, "_probe_once_with", side_effect=lambda *a, **k: swept.release() or envelope()):
+            gui.start_probe_thread(gui.PROBE, self.db, stop)
+            self.assertTrue(swept.acquire(timeout=2))
+            self.save()
+            self.assertTrue(swept.acquire(timeout=2), "no new check after the list changed")
+            stop.set()
+
+    def test_the_command_line_probe_reads_the_same_list(self):
+        self.save(sort="20")
+        self.save(sort="10", kind="llama-swap", endpoint="192.0.2.10:7999")
+        rows, warnings = gui.PROBE.read_rows(str(self.db))
+        self.assertEqual(warnings, [])
+        self.assertEqual([(r.sort, r.endpoint, r.provider) for r in rows],
+                         [(10, "192.0.2.10:7999", "llamaswap"), (20, "192.0.2.10:11434", "ollama")])
+
+    def test_fixture_has_no_list_to_edit(self):
+        with patch.object(gui, "HOSTS_DB", None):
+            self.assertIn("no host list to edit", self.request("GET", "/hosts")[2])
+            self.assertEqual(self.save()[0], 404)
+
+    def test_probe_and_gui_agree(self):
+        self.assertEqual(gui.VERSION, gui.PROBE.__version__)
+        self.assertEqual(set(gui.KIND_NAMES), set(gui.PROBE.KINDS))
 
 
 class TestFixture(unittest.TestCase):
