@@ -1,11 +1,13 @@
 # tests/test_gui.py
 from __future__ import annotations
 
+import http.client
 import importlib.util
 import json
 import re
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -32,7 +34,7 @@ gui = load_gui_module()
 class TestGuiCache(unittest.TestCase):
     def test_set_and_get_envelope_returns_copy(self):
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [{"hostname": "host1"}],
         }
@@ -44,8 +46,8 @@ class TestGuiCache(unittest.TestCase):
         self.assertEqual(gui.get_envelope()["results"][0]["hostname"], "host1")
 
     def test_envelope_ptag_is_stable_for_same_results(self):
-        env1 = {"schema_version": 3, "probed_at": "a", "results": [{"hostname": "h"}]}
-        env2 = {"schema_version": 3, "probed_at": "b", "results": [{"hostname": "h"}]}
+        env1 = {"schema_version": 5, "probed_at": "a", "results": [{"hostname": "h"}]}
+        env2 = {"schema_version": 5, "probed_at": "b", "results": [{"hostname": "h"}]}
 
         self.assertEqual(gui.envelope_ptag(env1), gui.envelope_ptag(env2))
 
@@ -80,14 +82,14 @@ class TestGuiHumanizers(unittest.TestCase):
 
 class TestGuiRendering(unittest.TestCase):
     def test_render_cards_fragment_empty_state(self):
-        html = gui.render_cards_fragment({"schema_version": 3, "probed_at": None, "results": []})
+        html = gui.render_cards_fragment({"schema_version": 5, "probed_at": None, "results": []})
 
         self.assertIn('id="host-cards"', html)
         self.assertIn("No hosts to display.", html)
 
     def test_render_cards_fragment_escapes_host_data(self):
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -118,7 +120,7 @@ class TestGuiRendering(unittest.TestCase):
 
     def test_render_cards_fragment_unreachable_state(self):
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -141,7 +143,7 @@ class TestGuiRendering(unittest.TestCase):
         self.assertIn('data-error-kind="timeout"', html)
 
     def test_render_full_page_contains_fragment_and_polling_route(self):
-        html = gui.render_full_page({"schema_version": 3, "probed_at": None, "results": []})
+        html = gui.render_full_page({"schema_version": 5, "probed_at": None, "results": []})
 
         self.assertIn("LLM Fleet Monitor", html)
         self.assertIn('hx-get="/fragment/hosts"', html)
@@ -152,7 +154,7 @@ class TestGuiRendering(unittest.TestCase):
         # prove it plays no part in id generation any more — only
         # (endpoint, provider) does.
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -187,7 +189,7 @@ class TestGuiRendering(unittest.TestCase):
         # ld-{slug}/dl-{slug} ids and data-count="0", not just the non-empty
         # <details> branches.
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -211,7 +213,7 @@ class TestGuiRendering(unittest.TestCase):
 
     def test_render_cards_fragment_openai_provider(self):
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -252,7 +254,7 @@ class TestGuiRendering(unittest.TestCase):
         # copy ("Available models") differs from the populated branch's
         # ("Downloaded models").
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -273,29 +275,29 @@ class TestGuiRendering(unittest.TestCase):
         self.assertIn('data-count="0"', html)
 
     def test_render_cards_fragment_same_hostname_same_provider_no_id_collision(self):
-        # Reproduces the real bug (two macstudio rows in production: native
+        # Reproduces the real bug (two studio rows in production: native
         # llama.cpp on :8000 and Ollama's OpenAI-compat shim on :11434, same
         # hostname, same provider). hostname is user-configurable free text
         # with no uniqueness guarantee, so it must play no part in id
         # generation — only (endpoint, provider) does.
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "native llama.cpp",
                     "provider": "openai",
-                    "endpoint": "192.168.10.5:8000",
+                    "endpoint": "192.0.2.10:8000",
                     "reachable": True,
                     "latency_ms": 10,
                     "openai": {"server": "llama.cpp", "models": [{"id": "m1", "owned_by": None}]},
                 },
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "OpenAI-compatible via Ollama",
                     "provider": "openai",
-                    "endpoint": "192.168.10.5:11434",
+                    "endpoint": "192.0.2.10:11434",
                     "reachable": True,
                     "latency_ms": 12,
                     "openai": {"server": "ollama", "models": [{"id": "m2", "owned_by": None}]},
@@ -305,10 +307,10 @@ class TestGuiRendering(unittest.TestCase):
 
         html = gui.render_cards_fragment(env)
 
-        self.assertIn('id="oa-192-168-10-5-8000-openai"', html)
-        self.assertIn('id="oa-192-168-10-5-11434-openai"', html)
-        self.assertIn('id="status-192-168-10-5-8000-openai"', html)
-        self.assertIn('id="status-192-168-10-5-11434-openai"', html)
+        self.assertIn('id="oa-192-0-2-10-8000-openai"', html)
+        self.assertIn('id="oa-192-0-2-10-11434-openai"', html)
+        self.assertIn('id="status-192-0-2-10-8000-openai"', html)
+        self.assertIn('id="status-192-0-2-10-11434-openai"', html)
 
         # General invariant: no id attribute value repeats anywhere in the
         # fragment, for any of the two rows' ld-/dl-/oa-/status- ids.
@@ -316,33 +318,31 @@ class TestGuiRendering(unittest.TestCase):
         self.assertEqual(len(ids), len(set(ids)), f"duplicate DOM ids: {ids}")
 
     def test_render_cards_fragment_same_endpoint_different_provider_no_id_collision(self):
-        # The OTHER real case found by cross-checking against
-        # example.llm-fleet.csv: Ollama serves its native API and an
+        # The OTHER real case: Ollama serves its native API and an
         # OpenAI-compatible /v1/models shim on the SAME port, so a fleet can
         # legitimately probe the identical host:port as two different
-        # providers (rows 20 + 40 in example.llm-fleet.csv both hit
-        # 192.168.10.5:11434 — one as ollama, one as openai). endpoint alone
+        # providers (one row as ollama, one as openai). endpoint alone
         # would collide here; only status-{slug} is at risk since ld-/dl-/oa-
         # already carry a provider-specific prefix, but provider is folded
         # into the shared slug for all four rather than special-casing one.
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "Ollama native API",
                     "provider": "ollama",
-                    "endpoint": "192.168.10.5:11434",
+                    "endpoint": "192.0.2.10:11434",
                     "reachable": True,
                     "latency_ms": 10,
                     "ollama": {"version": "0.31.1", "loaded": [], "downloaded": []},
                 },
                 {
-                    "hostname": "macstudio",
+                    "hostname": "studio",
                     "description": "OpenAI-compatible shim via Ollama, same port",
                     "provider": "openai",
-                    "endpoint": "192.168.10.5:11434",
+                    "endpoint": "192.0.2.10:11434",
                     "reachable": True,
                     "latency_ms": 11,
                     "openai": {"server": "ollama", "models": []},
@@ -352,8 +352,8 @@ class TestGuiRendering(unittest.TestCase):
 
         html = gui.render_cards_fragment(env)
 
-        self.assertIn('id="status-192-168-10-5-11434-ollama"', html)
-        self.assertIn('id="status-192-168-10-5-11434-openai"', html)
+        self.assertIn('id="status-192-0-2-10-11434-ollama"', html)
+        self.assertIn('id="status-192-0-2-10-11434-openai"', html)
 
         ids = re.findall(r'id="([^"]+)"', html)
         self.assertEqual(len(ids), len(set(ids)), f"duplicate DOM ids: {ids}")
@@ -366,7 +366,7 @@ class TestGuiRendering(unittest.TestCase):
         # actual whisper/piper rendering strings ("{n} models across ~{k} langs",
         # "{n} voices across {m} langs") rather than recovered — please double-check.
         env = {
-            "schema_version": 3,
+            "schema_version": 5,
             "probed_at": "now",
             "results": [
                 {
@@ -474,6 +474,276 @@ class TestGuiRendering(unittest.TestCase):
 
         self.assertEqual(code, 0)
         self.assertEqual(gui.get_envelope()["results"], [])
+
+
+def record(provider, block, endpoint="192.0.2.5:7999", hostname="studio", **extra):
+    rec = {"sort": 1, "hostname": hostname, "description": "", "endpoint": endpoint, "provider": provider,
+           "reachable": block is not None, "latency_ms": 1, "error": None, provider: block}
+    rec.update(extra)
+    return rec
+
+
+def down(kind, endpoint, provider="ollama", hostname="box", error=None):
+    return record(provider, None, endpoint, hostname, error=error or {"kind": kind, "detail": "raw detail"})
+
+
+def envelope(*results, **extra):
+    return dict({"schema_version": 5, "probed_at": "2026-01-02T12:00:00+00:00", "results": list(results)}, **extra)
+
+
+def swap_block(state_a="ready", state_b="stopped"):
+    def model(i, state):
+        return {"id": i, "name": f"Model {i}", "context_length": 64000, "state": state,
+                "ready_since": "2026-01-01T07:00:00Z" if state == "ready" else None, "loading_progress": None}
+    current = "b" if state_b == "starting" else "a" if state_a == "ready" else None
+    return {
+        "version": "v266", "in_flight": 0, "memory": {"used_bytes": 32 * 1024 ** 3, "total_bytes": 64 * 1024 ** 3},
+        "slots": [{"id": "large", "name": None, "strategy": "warm", "targets": ["a", "b"], "model": current,
+                   "replacing": "a" if state_a == "stopping" else None}],
+        "models": [model("a", state_a), model("b", state_b)],
+        "activity": {"last_id": 1, "truncated": False,
+                     "hours": [{"start": "2026-01-02T11:00:00+00:00", "requests": 3, "errors": 1}],
+                     "by_model": {"a": {"last_used": "2026-01-02T11:00:00Z", "tokens_per_second": 91.0}}},
+    }
+
+
+class TestLlamaSwapCard(unittest.TestCase):
+    def test_ready_slot(self):
+        html = gui.render_cards_fragment(envelope(record("llamaswap", swap_block())))
+        self.assertIn('data-state="ready"', html)
+        for text in ("Model a", "ready for 1 d 5 h", "91 tok/s", "used 1 h ago", "32 of 64 GB", "1 failed"):
+            self.assertIn(text, html)
+
+    def test_empty_slot(self):
+        html = gui.render_cards_fragment(envelope(record("llamaswap", swap_block("stopped"))))
+        self.assertIn('data-state="empty"', html)
+
+    def test_swap_in_progress_is_shown_and_announced(self):
+        html = gui.render_cards_fragment(envelope(record("llamaswap", swap_block("stopping", "starting"))))
+        self.assertIn('data-state="starting"', html)
+        self.assertIn("replacing Model a", html)
+        self.assertIn("LARGE is loading Model b", html)
+
+    def test_a_swap_changes_the_tag(self):
+        before = gui.render_cards(envelope(record("llamaswap", swap_block())))[0]
+        after = gui.render_cards(envelope(record("llamaswap", swap_block("stopping", "starting"))))[0]
+        self.assertNotEqual(before, after)
+
+    def test_card_survives_missing_extras(self):
+        block = dict(swap_block(), version=None, in_flight=None, memory=None, activity=None)
+        self.assertIn("Model a", gui.render_cards_fragment(envelope(record("llamaswap", block))))
+
+    def test_every_loaded_model_of_a_slot_gets_a_row(self):
+        block = swap_block("ready", "ready")
+        block["slots"].append({"id": "other", "targets": ["b"], "model": "b", "replacing": None})
+        html = gui.render_cards_fragment(envelope(record("llamaswap", block)))
+        self.assertEqual(html.count('data-state="ready"'), 2)       # b is not repeated under "large"
+        del block["slots"][1]
+        html = gui.render_cards_fragment(envelope(record("llamaswap", block)))
+        self.assertEqual(html.count('data-state="ready"'), 2)
+        self.assertEqual(html.count('<span class="slot-key">large</span>'), 2)
+
+    def test_not_used_yet_is_said_only_when_known(self):
+        block = swap_block()
+        block["activity"]["by_model"]["a"] = {"last_used": None, "tokens_per_second": None}
+        self.assertIn("not used yet", gui.render_cards_fragment(envelope(record("llamaswap", block))))
+        for activity in (None, dict(block["activity"], by_model={})):
+            html = gui.render_cards_fragment(envelope(record("llamaswap", dict(block, activity=activity))))
+            self.assertIn("Model a", html)
+            self.assertNotIn("not used yet", html)
+
+    def test_hours_that_were_not_read_say_so(self):
+        block = swap_block()
+        block["activity"].update(truncated=True, hours=[
+            {"start": "2026-01-02T09:00:00+00:00", "requests": None, "errors": None},
+            {"start": "2026-01-02T10:00:00+00:00", "requests": 1200, "errors": 0},
+            {"start": "2026-01-02T11:00:00+00:00", "requests": 3795, "errors": 2}])
+        html = gui.render_cards_fragment(envelope(record("llamaswap", block)))
+        for text in ("· not counted", "at least 1,200 requests", "· 3,795 requests, 2 failed",
+                     "only the newest 4,995 are counted", "<strong>4,995+</strong>"):
+            self.assertIn(text, html)
+
+    def test_model_names_are_escaped(self):
+        block = swap_block()
+        block["models"][0]["name"] = "<script>x</script>"
+        self.assertNotIn("<script>", gui.render_cards_fragment(envelope(record("llamaswap", block))))
+
+
+class TestPageTag(unittest.TestCase):
+    def at(self, probed_at, **block_changes):
+        block = dict(swap_block(), **block_changes)
+        return gui.render_cards(dict(envelope(record("llamaswap", block)), probed_at=probed_at))[0]
+
+    def test_tag_holds_while_nothing_visible_changes(self):
+        a = self.at("2026-01-02T12:00:10+00:00")
+        b = self.at("2026-01-02T12:00:20+00:00", memory={"used_bytes": 32 * 1024 ** 3 + 9_000_000, "total_bytes": 64 * 1024 ** 3})
+        self.assertEqual(a, b)
+
+    def test_tag_moves_when_a_relative_time_on_the_page_does(self):
+        self.assertNotEqual(self.at("2026-01-02T12:00:00+00:00"), self.at("2026-01-02T13:00:00+00:00"))
+
+    def test_tag_moves_when_checking_fails_or_rows_are_skipped(self):
+        env = envelope(record("llamaswap", swap_block()))
+        tags = {gui.render_cards(env)[0], gui.render_cards(env, "broken")[0], gui.render_cards(dict(env, warnings=["w"]))[0]}
+        self.assertEqual(len(tags), 3)
+
+
+class TestMachinesAndNotices(unittest.TestCase):
+    def test_rows_with_one_address_share_a_card(self):
+        html = gui.render_cards_fragment(envelope(
+            down("refused", "192.0.2.1:1"), down("refused", "192.0.2.1:2", "openai"), down("refused", "192.0.2.2:1")))
+        self.assertEqual(html.count('<article class="machine'), 2)
+
+    def test_ollama_and_its_openai_api_count_as_one_service(self):
+        html = gui.render_cards_fragment(envelope(
+            record("ollama", {"version": "1", "loaded": [], "downloaded": []}, "192.0.2.1:11434"),
+            record("openai", {"server": None, "models": [{"id": "m", "owned_by": None}]}, "192.0.2.1:11434")))
+        self.assertIn("1 of 1 up", html)
+        self.assertEqual(html.count('<section class="service"'), 1)
+
+    def test_a_failing_openai_api_is_not_hidden_by_a_working_ollama(self):
+        html = gui.render_cards_fragment(envelope(
+            record("ollama", {"version": "1", "loaded": [], "downloaded": []}, "192.0.2.1:11434"),
+            down("auth", "192.0.2.1:11434", "openai")))
+        self.assertIn("1 of 2 up", html)
+
+    def test_a_machine_that_is_off_is_reported_once(self):
+        html = gui.render_cards_fragment(envelope(
+            down("no-route", "192.0.2.1:1"), down("no-route", "192.0.2.1:2", "openai")))
+        self.assertEqual(html.count('class="notice bad"'), 1)
+        self.assertIn("probably off", html)
+
+    def test_an_http_error_is_shown_as_such(self):
+        def notice(detail):
+            return gui.render_cards_fragment(envelope(down("protocol", "192.0.2.1:1", error={"kind": "protocol", "detail": detail})))
+        self.assertIn("answered with an error. (HTTP 503: Service Unavailable)", notice("HTTP 503: Service Unavailable"))
+        self.assertIn("Check the kind and port. (HTTP 404: &lt;b&gt;)", notice("HTTP 404: <b>"))
+
+    def test_skipped_rows_and_failed_sweeps_are_visible(self):
+        self.assertIn("line 4: &lt;bad&gt;", gui.render_cards_fragment(envelope(warnings=["line 4: <bad>"])))
+        gui.set_sweep_error("CSV missing required column(s): kind")
+        try:
+            self.assertIn("CSV missing required column(s): kind", gui.render_cards_fragment(envelope()))
+        finally:
+            gui.set_sweep_error(None)
+
+
+class TestRapidMlxCard(unittest.TestCase):
+    def html(self, **cache):
+        cache = dict({"hits": 9, "misses": 1, "hit_rate": 0.9, "evictions": 325, "entry_count": 8, "memory_utilization": 0.52}, **cache)
+        return gui.render_cards_fragment(envelope(record("rapidmlx", {
+            "server": "uvicorn", "health": "healthy", "model_count": 1,
+            "models": [{"id": "org/m", "aliases": ["m2"], "context_length": 1000}],
+            "activity": {"uptime_s": 90000, "total_requests_processed": 5, "cache": cache, "metal": {"active_memory_gb": 5.19}},
+        })))
+
+    def card(self, health, **activity):
+        return gui.render_cards_fragment(envelope(record("rapidmlx", {
+            "health": health, "models": [{"id": "m"}], "activity": activity or None})))
+
+    def test_a_server_that_is_not_ready_does_not_look_ready(self):
+        for health, activity, word in (
+                ("loading", {"state": "idle"}, "loading"), ("blocked", {}, "blocked"),
+                ("healthy", {"state": "error"}, "error"), (None, {"state": "not_loaded"}, "not loaded")):
+            with self.subTest(word=word):
+                html = self.card(health, **activity)
+                self.assertIn(f'<i class="dot busy"></i>&#x2B06; Up, {word}<', html)
+                self.assertIn("<strong>0</strong><small>none loaded", html)
+
+    def test_a_working_server_is_not_flagged(self):
+        # An embeddings-only server says "not_loaded" while it works.
+        for health, state in (("healthy", "idle"), (None, "generating"), ("OK", "idle"), ("healthy", "not_loaded")):
+            with self.subTest(health=health, state=state):
+                html = self.card(health, state=state)
+                self.assertIn('<i class="dot ok"></i>&#x2B06; Up, idle<', html)
+                self.assertIn("1 on studio", html)
+
+    def test_what_the_server_sends_is_escaped(self):
+        bad = "<img src=x onerror=1>"
+        for html in (self.card("healthy", state="idle", num_running=bad), self.card(bad), self.card("healthy", state=bad)):
+            self.assertNotIn("<img src=x", html)
+            self.assertIn("&lt;img src=x", html)
+
+    def test_lifetime_evictions_raise_no_alarm(self):
+        self.assertNotIn("alarm", self.html())
+        self.assertIn('class="alarm"', self.html(memory_utilization=0.9))
+
+    def test_card_has_icon_and_alias(self):
+        self.assertIn("/images/OpenAI.png", self.html())
+        self.assertIn("m2", self.html())
+
+
+class TestServer(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._log = gui.Handler.log_message
+        gui.Handler.log_message = lambda *a: None
+        cls.srv = gui.ThreadingHTTPServer(("127.0.0.1", 0), gui.Handler)
+        cls.thread = threading.Thread(target=cls.srv.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.srv.shutdown()
+        cls.srv.server_close()
+        gui.Handler.log_message = cls._log
+
+    def get(self, path, headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", self.srv.server_address[1], timeout=5)
+        try:
+            conn.request("GET", path, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, resp.getheader("HX-PTag"), resp.read()
+        finally:
+            conn.close()
+
+    def test_unchanged_cards_are_not_sent_again(self):
+        gui.set_envelope(envelope(record("llamaswap", swap_block())))
+        status, tag, body = self.get("/fragment/hosts")
+        self.assertEqual(status, 200)
+        self.assertIn(b"Model a", body)
+        self.assertEqual(self.get("/fragment/hosts", {"HX-PTag": tag})[::2], (304, b""))
+        gui.set_envelope(envelope(record("llamaswap", swap_block("stopped"))))
+        self.assertEqual(self.get("/fragment/hosts", {"HX-PTag": tag})[0], 200)
+
+    def test_a_server_error_does_not_replace_the_cards(self):
+        gui.set_envelope(envelope(record("llamaswap", swap_block())))
+        config = re.search(r'name="htmx-config" content="([^"]+)"', self.get("/")[2].decode())[1]
+        self.assertEqual(json.loads(config.replace("&quot;", '"'))["noSwap"], [204, 304, "4xx", "5xx"])
+        with patch.object(gui, "render_cards", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.get("/fragment/hosts")[0], 500)
+            self.assertIn(b"Cards not updating", self.get("/fragment/checked")[2])
+        self.assertEqual(self.get("/fragment/hosts")[0], 200)
+        self.assertNotIn(b"Cards not updating", self.get("/fragment/checked")[2])
+
+    def test_page_carries_the_tag_and_needs_nothing_from_the_internet(self):
+        _status, _tag, body = self.get("/")
+        page = body.decode("utf-8")
+        self.assertIn(f'hx-ptag="{self.get("/fragment/hosts")[1]}"', page)
+        linked = re.findall(r'(?:src|href)="([^"]+)"', re.sub(r"<!--.*?-->", "", page, flags=re.S))
+        self.assertTrue(linked)
+        for url in linked:
+            self.assertTrue(url.startswith("/"), url)
+            self.assertEqual(self.get(url)[0], 200, url)
+
+    def test_vendored_htmx_has_what_the_page_relies_on(self):
+        # v1 relied on a ptag extension its htmax.js did not contain.
+        self.assertIn("registerExtension('ptag'", (ROOT / "hx-ptag.js").read_text(encoding="utf-8"))
+        htmx = (ROOT / "htmax.js").read_text(encoding="utf-8")
+        for needed in ("innerMorph", "morphIgnore", "htmx-config"):
+            self.assertIn(needed, htmx)
+
+    def test_unknown_paths_are_404(self):
+        for path in ("/nope", "/llm-fleet.csv", "/images/../llm-fleet.csv"):
+            self.assertEqual(self.get(path)[0], 404, path)
+
+
+class TestFixture(unittest.TestCase):
+    def test_sample_covers_every_provider_and_renders(self):
+        env = json.loads((ROOT / "sample.json").read_text(encoding="utf-8"))
+        self.assertEqual(env["schema_version"], 5)
+        self.assertEqual({r["provider"] for r in env["results"]}, set(gui.KIND_NAMES))
+        self.assertIn('data-state="ready"', gui.render_cards_fragment(env))
 
 
 class TestPtagNormalization(unittest.TestCase):

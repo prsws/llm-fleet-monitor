@@ -2,6 +2,8 @@
 
 Installation, configuration, service management, and validation guide
 
+_Any Debian machine with Python works the same way: skip sections 3 and 4 and start at section 5._
+
 ## 1. Purpose and Scope
 LLM Fleet Monitor is a small, dependency-free Python tool for answering one operational question quickly: which local AI inference hosts are running what right now. This guide documents how to install and run it inside a Proxmox VE 9.1 Linux Container using only the operating system packages required for Python, Git, networking, and service management.
 The deployment described here keeps the monitor isolated in its own LXC, runs the optional dashboard on localhost by default, and uses read-only network probes against Ollama and Wyoming protocol services. No monitored inference host needs an agent, SSH access, or file changes.
@@ -10,7 +12,7 @@ LLM Fleet Monitor ships as two Python scripts:
 * llm-fleet-monitor.py — the command-line probe. It reads a CSV host list, probes all endpoints concurrently, and prints either a readable report or JSON output.
 * gui.py — an optional lightweight web dashboard. It polls the probe every 10 seconds and renders live host cards in a browser.
 
-The tool monitors Ollama over its HTTP API, Whisper/Piper speech services over the Wyoming protocol, and OpenAI-compatible runners (e.g., llama.cpp) over `/v1/models` HTTP. It reports reachability, versions, loaded Ollama models, GPU versus CPU residency, keep-alive countdowns, downloaded model inventory, and available speech models or voices.
+The tool monitors Ollama over its HTTP API, Whisper/Piper speech services over the Wyoming protocol, and llama-swap, rapid-mlx and other OpenAI-compatible runners (e.g., llama.cpp) over HTTP. It reports reachability, versions, loaded Ollama models, GPU versus CPU residency, keep-alive countdowns, downloaded model inventory, and available speech models or voices.
 
 ## 3. Recommended LXC Design
 Use an unprivileged Debian-based LXC. Proxmox containers share the host kernel and are intended for lightweight Linux workloads; unprivileged containers improve isolation by mapping container root to an unprivileged host UID range.
@@ -70,7 +72,7 @@ cd /opt/llm-fleet-monitor
 ```
 
 ## 7. Configure the Host List
-The monitor reads a CSV file with one row per service endpoint. A single row must select exactly one service type: Ollama, Whisper, Piper, or OpenAI-compatible.
+The monitor reads a CSV file with one row per service endpoint. The `kind` column says what each one is: `llama-swap`, `ollama`, `openai`, `rapid-mlx`, `whisper` or `piper`.
 The sort column must not be empty and controls the dashboard's display order (ties are broken by `endpoint`, never `hostname`). Dashboard card element ids are likewise derived from `endpoint` and provider, not `hostname` — `hostname` is a free-text, user-configurable label with no format constraints or uniqueness requirement, and may repeat across rows without causing display collisions (e.g. one physical box probed on multiple ports/providers under the same hostname label).
 ```
 cd /opt/llm-fleet-monitor
@@ -81,12 +83,16 @@ nano llm-fleet.csv
 ```
 Example CSV:
 
-| sort | hostname  | description            | endpoint              | ollama | whisper | piper | openai |
-|------|-----------|------------------------|-----------------------|--------|---------|-------|--------|
-| 10   | gpu-box   | Main Ollama box        | <your-ip-here>:11434 | true   | false   | false | false  |
-| 20   | voice-stt | Whisper speech-to-text | <your-ip-here>:10300 | false  | true    | false | false  |
-| 30   | voice-tts | Piper text-to-speech   | <your-ip-here>:10200 | false  | false   | true  | false  |
-| 40   | llamabox  | llama.cpp on NUC       | <your-ip-here>:8080  | false  | false   | false | true   |
+| sort | hostname | description           | endpoint             | kind       |
+|------|----------|-----------------------|----------------------|------------|
+| 10   | studio   | llama-swap            | <your-ip-here>:7999  | llama-swap |
+| 20   | gpu-box  | Main Ollama box       | <your-ip-here>:11434 | ollama     |
+| 30   | mini     | rapid-mlx             | <your-ip-here>:8000  | rapid-mlx  |
+| 40   | mini     | Speech to text        | <your-ip-here>:10300 | whisper    |
+| 50   | mini     | Text to speech        | <your-ip-here>:10200 | piper      |
+| 60   | llamabox | llama.cpp on NUC      | <your-ip-here>:8080  | openai     |
+
+Lists from before the `kind` column still work, but llama-swap needs `kind`. See README.md.
 
 Keep the real CSV private. It contains internal hostnames, IP addresses, ports, and service roles. Add llm-fleet.csv to .gitignore and commit only sanitized examples.
 
@@ -122,7 +128,7 @@ ssh -L 8766:127.0.0.1:8766 root@<lxc-ip>
 ```
 Then open http://127.0.0.1:8766 on your workstation.
 
-_If you want to expose the dashboard publicly, edit gui.py and change its default host to 0.0.0.0. You can also change the port._
+_To open the dashboard to your network, add `--host 0.0.0.0`. There is no login, so do this only on a network you trust. `--port` and `--title` change the port and the page heading. None of these need an edit to gui.py._
 
 
 ## 10. Create a systemd Service for the Dashboard
@@ -130,7 +136,7 @@ Create a service so the dashboard starts automatically when the LXC boots.
 
 gui.py never writes to disk at runtime — the probe result cache lives in memory only, there are no log/state files (journald captures stdout/stderr), and CSV/style/image/htmax assets are opened read-only. The unit below reflects that: `ProtectSystem=strict` mounts the entire filesystem read-only for the service with no `ReadWritePaths=` carved out at all, rather than the more common `full` + an explicit writable app directory. Editing `llm-fleet.csv` (Section 7) is a separate, manual root/sudo shell action outside this service's process tree, so it's unaffected by this sandboxing.
 ```
-cat > /etc/systemd/system/llm-fleet-dashboard.service <<'EOF'
+cat > /etc/systemd/system/llmfm.service <<'EOF'
 [Unit]
 Description=LLM Fleet Monitor Dashboard
 After=network-online.target
@@ -156,12 +162,12 @@ EOF
 Then enable it:
 ```
 systemctl daemon-reload
-systemctl enable --now llm-fleet-dashboard.service
-systemctl status llm-fleet-dashboard.service
+systemctl enable --now llmfm.service
+systemctl status llmfm.service
 ```
 Review logs with:
 ```
-journalctl -u llm-fleet-dashboard.service -f
+journalctl -u llmfm.service -f
 ```
 
 ## 11. Optional: Cron-Friendly CLI Monitoring
@@ -184,6 +190,8 @@ The LXC must be able to initiate outbound TCP connections to every endpoint list
 * Wyoming Whisper: commonly TCP 10300.
 * Wyoming Piper: commonly TCP 10200.
 * OpenAI-compatible runners (llama.cpp): commonly TCP 8080, varies by runner.
+* rapid-mlx: commonly TCP 8000.
+* llama-swap: whatever its `--listen` option says. The model servers behind it need not be reachable.
 * Dashboard: TCP 8766 only inside the LXC by default because it binds to localhost.
 
 Basic reachability tests from inside the LXC:
@@ -210,19 +218,19 @@ Update the checked-out repository and restart the dashboard service.
 cd /opt/llm-fleet-monitor
 git pull
 chown -R llmfm:llmfm /opt/llm-fleet-monitor
-systemctl restart llm-fleet-dashboard.service
-systemctl status llm-fleet-dashboard.service
+systemctl restart llmfm.service
+systemctl status llmfm.service
 ```
 Before updating, copy or commit any local changes outside the private CSV. Do not overwrite llm-fleet.csv unless you intentionally want to replace the host list.
 
 ## 15. Validation Checklist
 * python3 --version reports Python 3.8 or newer.
-* llm-fleet.csv exists, has a header row, and each service row has exactly one true provider flag.
+* llm-fleet.csv exists, has a header row, and each row has a valid `kind`.
 * The CLI probe produces a readable report.
 * --json produces a single JSON envelope with schema_version, probed_at, and results.
 * The dashboard service is active if the optional web UI is enabled.
 * curl http://127.0.0.1:8766/status.json returns current status from inside the LXC.
-*	Expected unreachable endpoints are classified as timeout, refused, DNS, or protocol rather than crashing the sweep.
+*	Expected unreachable endpoints are classified as timeout, refused, no-route, dns, auth, or protocol rather than crashing the sweep.
 
 ## 16. Running Tests
 
@@ -231,7 +239,7 @@ cd /opt/llm-fleet-monitor
 python3 -m unittest
 ```
 
-Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero test count in the output (e.g., "Ran 23 tests").
+Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero test count in the output (e.g., "Ran 109 tests").
 
 ## 17. Troubleshooting
 
@@ -239,16 +247,16 @@ Tests discover automatically via `tests/test_*.py` pattern. Expect a nonzero tes
 |---|----------------------------------------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------|
 |Unable to pull git repo	| Network issues or incorrect SSH key setup.                                                                                             | Ensure the container can reach GitHub over HTTPS and that any required authentication is configured.   |
 |CLI probe crashes with ImportError	| Missing Python packages or incompatible versions.                                                                                      | Review and install missing Python libraries from within the LXC.                                       |
-|CSV rows are skipped	| Zero or multiple provider flags are true	                                                                                              | Edit the row so exactly one of ollama, whisper, piper, or openai is true.                              |
+|CSV rows are skipped	| The `kind` is missing or misspelled	                                                                                              | Fix the row; the warning names it. The dashboard lists skipped rows too.                               |
 |Ollama endpoint is refused	| Ollama is not listening on the listed host and port	                                                                                   | Verify Ollama is running and reachable from the LXC with curl or nc.                                   |
 |DNS failure	| Container cannot resolve the hostname	                                                                                                 | Check the LXC DNS settings in Proxmox or use a static IP in the CSV.                                   |
-|Dashboard starts but browser looks unstyled	| The browser cannot load Pico.css from the CDN	| Allow browser internet access for styling or accept the unstyled functional page.                      |
-|Dashboard not reachable from another machine	| It binds to localhost by design	| Use an SSH tunnel, or intentionally place it behind a secured reverse proxy if LAN access is required. | 
-|Service fails after update	| Changed path, permissions, or Python script behavior	                                                                                  | Run the CLI manually as llmfm, then review journalctl -u llm-fleet-dashboard.service.                  |
+|Dashboard starts but browser looks unstyled	| pico.min.css or style.css is missing next to gui.py	| Restore the files from the repository. No internet access is needed.                      |
+|Dashboard not reachable from another machine	| It binds to localhost by design	| Use an SSH tunnel, or start it with `--host 0.0.0.0` on a trusted network. | 
+|Service fails after update	| Changed path, permissions, or Python script behavior	                                                                                  | Run the CLI manually as llmfm, then review journalctl -u llmfm.service.                  |
 
 ## 18. Operational Notes
 * The monitor is read-only and does not modify the inference hosts it checks.
 * A dead or slow host should not abort a sweep; it is reported as unreachable.	
 * The JSON schema is versioned. Consumers should read schema_version and tolerate added fields because they're coming!
 * SPILLED in Ollama output indicates a model is only partially resident in GPU memory and has fallen back to system RAM.	
-* HTMX is vendored locally as htmax.js, while Pico.css is loaded by the browser from a CDN at runtime.
+* htmx (htmax.js, hx-ptag.js) and Pico.css (pico.min.css) are vendored; the page needs no internet access.

@@ -6,8 +6,10 @@ Point it at a list of hosts and it reports, per host:
 
 - **Ollama** — version, currently-loaded models with their keep-alive countdown and GPU-vs-CPU residency (it flags models that have *spilled* to CPU), and the downloaded-model inventory.
 - **Whisper / Piper** (Wyoming protocol speech services) — program, version, and a summary of available models / voices and languages.
-- **OpenAI-compatible runners** (e.g. llama.cpp with `/v1/models` endpoint) — server, available model inventory (liveness + inventory only; no loaded/idle, TTL, or VRAM data for this provider — use the native `ollama` flag for full Ollama host metrics).
-- **Reachability** — up, idle, or unreachable (with a classified reason: timeout, refused, DNS, protocol, auth).
+- **llama-swap** — which model fills each slot (selector), models loading or unloading right now, tokens per second and last use per loaded model, requests per hour over the last 24 hours, requests in flight, and the machine's memory.
+- **rapid-mlx** — models, requests and tokens since it started, queue, prompt cache and memory.
+- **OpenAI-compatible runners** (e.g. llama.cpp with `/v1/models` endpoint) — server and available models only; this API doesn't say what is loaded. For Ollama use the native `ollama` kind.
+- **Reachability** — up or unreachable, with a classified reason: timeout, refused, no-route (the machine is probably off), dns, protocol, auth.
 
 It ships as two pieces:
 
@@ -23,7 +25,7 @@ Both are **pure Python standard library** — no `pip install`, no frameworks.
 - Python **3.8 or newer**.
 - That's it. No third-party packages.
 
-The web dashboard loads [Pico.css](https://picocss.com/) from a CDN at runtime (so the browser needs internet access for styling). **HTMX is not loaded from a CDN — it's vendored locally** in this repo as `htmax.js`; see *Notes* below for why.
+The web dashboard needs no internet access either: [Pico.css](https://picocss.com/) and [htmx](https://htmx.org/) are vendored in this repo.
 
 ---
 
@@ -52,30 +54,28 @@ python3 gui.py
 Both tools read a CSV with a header row. **One row = one endpoint = one service.**
 
 ```csv
-sort,hostname,description,endpoint,ollama,whisper,piper,openai
-10,gpu-box,"Main Ollama box",192.168.1.20:11434,true,false,false,false
-20,voice-stt,"Whisper speech-to-text",192.168.1.30:10300,false,true,false,false
-30,voice-tts,"Piper text-to-speech",192.168.1.30:10200,false,false,true,false
-40,llamabox,"llama.cpp endpoint",192.168.1.40:8080,false,false,false,true
+sort,hostname,description,endpoint,kind
+10,studio,"llama-swap in front of several models",192.0.2.10:7999,llama-swap
+20,gpu-box,"Main Ollama box",192.0.2.20:11434,ollama
+30,mini,"rapid-mlx",192.0.2.30:8000,rapid-mlx
+40,mini,"Speech to text",192.0.2.30:10300,whisper
+50,mini,"Text to speech",192.0.2.30:10200,piper
+60,llamabox,"llama.cpp endpoint",192.0.2.40:8080,openai
 ```
 
 | Column        | Meaning                                                                 |
 |---------------|-------------------------------------------------------------------------|
 | `sort`        | Integer display/order key. Required, must not be empty. Rows are ordered by `sort`; ties are broken by `endpoint`. |
-| `hostname`    | A free-text label for the row (shown in the report). Not used for ordering or uniqueness — see `sort` and `endpoint`. |
+| `hostname`    | A free-text label for the row. Not used for ordering or uniqueness — see `sort` and `endpoint`. The dashboard puts rows with the same address on one card, titled with the first row's hostname. |
 | `description` | A short sentence describing the check. Quote it if it contains commas.  |
 | `endpoint`    | `host:port` for this one service. Host may be an IP or DNS name; the port is required. |
-| `ollama`      | `true`/`false` — probe this endpoint as Ollama.                         |
-| `whisper`     | `true`/`false` — probe this endpoint as a Wyoming Whisper service.      |
-| `piper`       | `true`/`false` — probe this endpoint as a Wyoming Piper service.        |
-| `openai`      | `true`/`false` — probe this endpoint as OpenAI-compatible (e.g., llama.cpp `/v1/models`). |
+| `kind`        | What answers there: `llama-swap`, `ollama`, `openai` (any OpenAI-compatible server, e.g. llama.cpp), `rapid-mlx`, `whisper` or `piper` (Wyoming speech services). Case, hyphens and underscores don't matter. |
 
 Rules:
 
 - `sort` is required and must be an integer. Rows with a missing or non-integer `sort` are skipped with a warning.
-- `openai` column is required as of schema version 3. Existing host lists must add it (all-false is fine); a CSV without it is rejected at startup with exit code 2.
-- **Exactly one** of `ollama` / `whisper` / `piper` / `openai` must be `true` per row — that selects how the endpoint is probed. (A single `host:port` addresses one service, so a row with zero or several flags set is skipped with a warning.)
-- Booleans are case-insensitive; `true/t/1/yes/y` are truthy, everything else is false.
+- Rows with a missing or unknown `kind` are skipped with a warning.
+- **Older lists still work.** Before schema version 5 the kind was one true/false column per provider (`ollama,whisper,piper,openai` and optionally `rapidmlx`), with exactly one `true` per row. There is no such column for llama-swap: to monitor it, switch the list to `kind`. A list can have both; a filled-in `kind` wins.
 
 > **Heads up — don't commit your real host list.** A populated `llm-fleet.csv` is a map of your internal network (IPs, hostnames, which boxes run inference). Keep it out of version control. Ship/commit only a sanitized `example.llm-fleet.csv` with dummy values, and add `llm-fleet.csv` to your `.gitignore`.
 
@@ -91,8 +91,8 @@ python3 llm-fleet-monitor.py HOSTS_CSV [--timeout SECONDS] [--json] [--verbose] 
 |--------------------------|-------------------------------------------------------------------------------------------|
 | `HOSTS_CSV`              | Path to the host-list CSV (required).                                                    |
 | `--timeout SECONDS`      | Per-endpoint connect+read timeout. Default `3.0`.                                        |
-| `--json`                 | Emit the JSON envelope (`schema_version: 3`) to stdout instead of text. Ignores `--verbose`. |
-| `--verbose`              | Text mode only: expand the full Whisper/Piper/OpenAI model lists instead of a count.    |
+| `--json`                 | Emit the JSON envelope (`schema_version: 5`) to stdout instead of text. Ignores `--verbose`. |
+| `--verbose`              | Text mode only: expand the full model and voice lists instead of a count. |
 | `--fail-on-unreachable`  | Exit with code `1` if any endpoint was unreachable (useful for cron / monitoring).      |
 
 The probe runs all endpoints **concurrently**, with a per-endpoint timeout, and one dead host never aborts the sweep — unreachable hosts are reported, not fatal.
@@ -128,9 +128,17 @@ voice-stt — Whisper speech-to-text
 
 ### JSON output
 
-`--json` prints a single envelope: `{ "schema_version": 3, "probed_at": "...", "results": [ ... ] }`. This is the stable, machine-readable contract — point dashboards or monitoring at it. The schema is versioned; fields are added, never silently renamed.
+`--json` prints a single envelope: `{ "schema_version": 5, "probed_at": "...", "results": [ ... ], "warnings": [ ... ] }`. This is the stable, machine-readable contract — point dashboards or monitoring at it. The schema is versioned; changes are listed here.
 
-**Schema version 3** (current): adds the `openai` provider block and `auth` error kind. Every record carries all four provider keys (`ollama`, `whisper`, `piper`, `openai`), with exactly one non-null per row (matching the `provider` field). OpenAI-compatible endpoints report only inventory and server info; see the provider list above for limitations.
+Every record carries all six provider keys (`ollama`, `whisper`, `piper`, `openai`, `rapidmlx`, `llamaswap`). The one matching `provider` is filled in when the host is reachable; the rest are `null`.
+
+**Schema version 5** (current):
+
+- Adds the `llamaswap` block: `version`, `slots`, `models`, `in_flight`, `memory`, `activity`. `models` leaves out aliases and models on peers, and includes unlisted models only while they are loaded. If `activity.truncated` is true there were more requests than the probe reads: the oldest `hours` then have `null` counts, and the first counted hour may be incomplete.
+- Adds the top-level `warnings` list (skipped host-list rows) and the `no-route` error kind.
+- `rapidmlx`: a model listed under two names is now one entry with `aliases`; adds `context_length` and `is_embedding`; `health` is now one word, `healthy` or what keeps the server from being ready (such as `loading`); `residency` is gone (it was a fixed text, not a reading).
+
+Version 4 added the `rapidmlx` block. Version 3 added `openai` and the `auth` error kind.
 
 ---
 
@@ -145,16 +153,21 @@ python3 gui.py [--fixture] [--csv PATH] [--port N]
 | `--fixture`    | Serve a captured `sample.json` instead of probing live hosts (handy for trying the UI, or development with no hosts up). |
 | `--csv PATH`   | Use a specific host list. Default: `llm-fleet.csv` next to the script.           |
 | `--port N`     | Port to bind. Default `8766`.                                                    |
+| `--host ADDR`  | Address to bind. Default `127.0.0.1` (this machine only). `0.0.0.0` opens it to your whole network, **without a login**. |
+| `--title TEXT` | Page title and heading. Default `LLM Fleet Monitor`.                             |
 
-The dashboard binds to `127.0.0.1` (localhost only) and serves three routes:
+It serves these routes:
 
 | Route              | Returns                                                       |
 |--------------------|--------------------------------------------------------------|
 | `GET /`            | The full page — host cards that auto-refresh.                |
-| `GET /fragment/hosts` | Just the cards fragment (what the page polls every 10 s). |
+| `GET /fragment/hosts` | Just the cards fragment (what the page polls every 10 s). Answers `304` when the page already shows it. |
+| `GET /fragment/checked` | The "Checked 16:30:05" line. |
 | `GET /status.json` | The raw JSON envelope (the same machine-readable contract as the probe's `--json`). |
 
-How it works: a background thread re-runs the probe every 10 seconds and caches the result in memory; the HTTP handlers only ever read that cache, so a slow or dead host can't hang the page. The browser polls the fragment via HTMX and only repaints when the data actually changes.
+How it works: a background thread re-runs the probe every 10 seconds and caches the result in memory; the HTTP handlers only ever read that cache, so a slow or dead host can't hang the page. The browser polls the fragment via HTMX and only repaints when the data actually changes. Nothing is stored: the 24-hour request history is llama-swap's own.
+
+Problems with the host list show on the page too: skipped rows are listed, and if a check fails altogether the page keeps the last good results and says it is not updating. A server error doesn't clear an open page either: the cards stay, and the "Checked" line says they are not updating.
 
 ---
 
@@ -163,25 +176,26 @@ How it works: a background thread re-runs the probe every 10 seconds and caches 
 - **Ollama** is queried over its HTTP API (`/api/version`, `/api/ps`, `/api/tags`) — no SSH, no agent on the host.
 - **Whisper / Piper** are queried over the **Wyoming protocol** (TCP) using its `describe`→`info` handshake — the tool asks the service to describe itself and reads back program, version, and available models/voices. No audio is sent.
 - **OpenAI-compatible runners** are queried over HTTP at `GET /v1/models` — read-only inventory check. No API key support; endpoints that require authentication report an `auth` error.
+- **rapid-mlx** adds `/health` and `/v1/status`.
+- **llama-swap** (checked against v266) is queried at `/v1/models`, `/api/events` (only the opening snapshot; `/running` if that fails), `/api/version`, `/metrics` and `/api/metrics/activity`. The history is re-read only after a new request, because llama-swap's database is shared with live traffic. Prompts, request headers, client addresses and model start commands are never kept.
 
-Everything is read-only network probing. The tool never writes to or changes the hosts it monitors.
+Everything is read-only network probing. The tool never writes to or changes the hosts it monitors. **A GET is not automatically harmless:** llama-swap's `GET /unload` unloads models, and anything under `/upstream/` can start one. The probe therefore refuses any path that is not on its short list (`ALLOWED_PATHS`), also when a server redirects to it.
 
-To add a provider later, the design is meant to grow by adding a new boolean column and a new probe — the per-row, one-service-per-endpoint shape stays the same.
+To add a provider, add a `kind` and a probe — the one-service-per-row shape stays the same.
 
 ---
 
 ## Notes & known rough edges
 
-- **HTMX is vendored locally, not loaded from a CDN.** The dashboard uses **HTMX 4** (a pre-release/beta at time of writing), served from the `htmax.js` file bundled in this repo rather than from a CDN. Reason: when loaded from the CDN with a pinned Subresource Integrity (SRI) hash, the browser refused to execute the beta build (SRI / cross-origin enforcement — a moving pre-release artifact and a pinned hash don't reliably agree). Serving a vetted local copy sidesteps that entirely and, as a bonus, means the dashboard's interactivity has no external CDN dependency. If you fork this and move to a stable HTMX release, you can switch back to a CDN `<script>` tag with a matching SRI hash, or keep vendoring — both work.
-- **`htmax.js` shows up as JavaScript in GitHub's language bar.** That's expected — it's a real vendored library file. To have GitHub classify the repo as Python, add a `.gitattributes` marking it vendored: `htmax.js linguist-vendored`.
-- The dashboard is intentionally tiny and localhost-only. If you want to expose it on a LAN or add authentication, that's on you — it ships with no auth.
+- **htmx and Pico.css are vendored, not loaded from a CDN**, so the page works offline and never changes under you. `htmax.js` and `hx-ptag.js` are the unmodified files from htmx 4.0.2 (`dist/htmax.js`, `dist/ext/hx-ptag.js`); `pico.min.css` is Pico 2.1.1. To update, replace the files — don't edit them. `hx-ptag.js` is what lets the server answer "nothing changed"; `htmax.js` does not include it.
+- The dashboard is intentionally tiny and localhost-only by default. `--host 0.0.0.0` opens it to your network; it ships with no login.
 
 ---
 
 ## Third-party components
 
-- **HTMX** (`htmax.js`, vendored in this repo) — © Big Sky Software, licensed **[0BSD](https://opensource.org/license/0bsd) (Zero-Clause BSD)**. 0BSD is public-domain-equivalent and requires no attribution; this note is provenance, not obligation. Upstream: [htmx.org](https://htmx.org/).
-- **Pico.css** (loaded from CDN) — licensed **MIT**. Upstream: [picocss.com](https://picocss.com/).
+- **HTMX** 4.0.2 (`htmax.js` and `hx-ptag.js`, vendored in this repo) — © Big Sky Software, licensed **[0BSD](https://opensource.org/license/0bsd) (Zero-Clause BSD)**. 0BSD is public-domain-equivalent and requires no attribution; this note is provenance, not obligation. Upstream: [htmx.org](https://htmx.org/).
+- **Pico.css** 2.1.1 (`pico.min.css`, vendored in this repo) — licensed **MIT**. Upstream: [picocss.com](https://picocss.com/).
 
 ## License
 
