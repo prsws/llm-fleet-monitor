@@ -1,88 +1,175 @@
-.page-title {
-  color: navy;
-  font-size: 2rem;
+/* LLM Fleet Monitor. Everything comes from Pico variables, so light and dark
+   follow the system. The only fixed colors are the ones declared here: they
+   carry meaning and always sit next to words that say the same thing. */
+:root {
+  --ok: #0aac23;
+  --busy: #fbb315;
+  --bad: #dc3c3d;
+  --bar: #257de0;
+  --gap: calc(var(--pico-spacing) * .75);
+  --pico-font-size: 93.75%;
 }
 
-.property-name {
-  font-size: 0.7rem;
-  font-weight: bold;
-  color: navy;
+@media (prefers-color-scheme: dark) {
+  :root { --bar: #338ced; }
 }
 
-.property-name-alt {
-  font-size: 0.8rem;
-  font-weight: bold;
-  color: blue;
-}
+main.container { padding-block: var(--pico-spacing); }
+h1, h2, p, article { margin: 0; }
+h2 { font-size: 1.1rem; }
+small { color: var(--pico-muted-color); }
 
-.property-name-alt2 {
-  font-size: 0.8rem;
-  font-weight: bold;
-  color: green;
-}
-
-.property-value {
-  font-size: 0.8rem;
-  font-weight: normal;
-  color: black;
-}
-
-#host-cards {
+/* --- Page head --- */
+.page-head {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--pico-spacing);
-  align-items: flex-start;
-}
-
-#host-cards > article {
-  flex: 1 1 22rem;
-  max-width: 32rem;
-}
-
-/* Host card header with two-line layout */
-#host-cards > article > header.host-card-header {
-  display: block;
-  line-height: 1;
-  margin-bottom: calc(var(--pico-spacing) * 0.5);
-  background-color: lightcyan;
-  color: navy;
-}
-
-#host-cards .host-title {
-  font-weight: 600;
-  font-size: 1.05rem;
-}
-
-#host-cards .host-desc {
-  color: var(--pico-muted-color, var(--pico-color));
-  font-size: 0.9rem;
-  opacity: 0.78;
-  margin-top: 0.125rem;
-}
-
-/* Compact tables for per-model attributes (Pico classless tables) */
-.model-table {
-  margin-bottom: calc(var(--pico-spacing) * 0.2);
-}
-
-.model-table th, .model-table td {
-  padding: calc(var(--pico-spacing) * .25) calc(var(--pico-spacing) * .5);
-}
-
-.model-table td:first-child {
-  color: var(--pico-muted-color, currentColor);
-  white-space: nowrap;
-  width: 1%;
-}
-
-/* Compact status table at top of each card; shares model-table styling */
-.status-table {
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 0 var(--pico-spacing);
   margin-bottom: var(--pico-spacing);
 }
+.page-title { font-size: 1.35rem; }
 
-/* Compact status table at top of each card; shares model-table styling */
-.indent-span {
-  padding: .2rem .4rem;
+/* --- Summary tiles --- */
+.summary {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr));
+  gap: var(--gap);
+  margin-bottom: var(--gap);
+}
+.summary strong { display: block; font-size: 1.35rem; line-height: 1.3; }
+.summary progress { margin: calc(var(--pico-spacing) * .25) 0 0; }
+
+/* --- Notices --- */
+.notice {
+  border-left: .25rem solid var(--bad);
+  background: var(--pico-card-background-color);
+  box-shadow: var(--pico-card-box-shadow);
+  padding: calc(var(--pico-spacing) * .6) var(--pico-spacing);
+  margin-bottom: var(--gap);
+}
+.notice.busy { border-color: var(--busy); }
+.notice small { display: block; }
+
+/* --- Machines --- */
+.machines { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(22rem, 100%), 1fr)); gap: var(--gap); align-items: start; }
+.machines.split { grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr); }
+.machines.split > div { display: grid; gap: var(--gap); min-width: 0; }
+@media (max-width: 860px) {
+  .machines.split { grid-template-columns: minmax(0, 1fr); }
+}
+.machine { min-width: 0; }
+.machine > header, .service > header {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0 var(--pico-spacing);
+}
+.machine > header { margin-bottom: 0; }
+.status { white-space: nowrap; font-size: .9rem; }
+.service-sub .status { font-size: inherit; white-space: normal; }
+
+.dot {
+  display: inline-block;
+  width: .6rem;
+  height: .6rem;
+  margin-right: .35rem;
+  border-radius: 50%;
+  background: var(--ok);
+}
+.dot.busy { background: var(--busy); }
+.dot.bad { background: var(--bad); }
+.dot.idle { background: none; border: 2px solid var(--pico-muted-color); }
+
+/* --- One service --- */
+.service { margin: 0; padding: var(--gap) 0; }
+.service + .service { border-top: var(--pico-border-width) solid var(--pico-muted-border-color); }
+.service:last-child { padding-bottom: 0; }
+.service img {
+  width: 1.3rem;
+  height: 1.3rem;
+  margin-right: .4rem;
+  border-radius: .2rem;
+  background: white;
+  vertical-align: -.25rem;
+}
+.service-sub { overflow-wrap: anywhere; line-height: 1.35; margin-bottom: .35rem; }
+
+.facts {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: .1rem var(--gap);
+  margin: 0 0 .4rem;
+  font-size: .9rem;
+}
+.facts dt { font-weight: normal; color: var(--pico-muted-color); }
+.facts dd { margin: 0; overflow-wrap: anywhere; }
+
+.service details { margin: .25rem 0 0; padding: 0; border: 0; }
+.service details > summary { font-size: .9rem; color: var(--pico-muted-color); }
+.service details[open] > summary { margin-bottom: .35rem; }
+.service details ul { margin: 0 0 .5rem; padding-left: 1.1rem; font-size: .9rem; }
+.service details li { margin: 0; }
+.service table { margin-bottom: .35rem; font-size: .85rem; }
+.service th, .service td { padding: .2rem .5rem; overflow-wrap: anywhere; }
+.model-table th { font-weight: 600; }
+.model-table td:first-child { width: 1%; white-space: nowrap; color: var(--pico-muted-color); }
+
+/* --- llama-swap slots --- */
+.slots { display: grid; gap: .5rem; margin: .4rem 0 .7rem; }
+.slot {
+  display: grid;
+  grid-template-columns: 4.6rem minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--gap);
+  padding: .55rem var(--gap);
+  border: var(--pico-border-width) solid var(--pico-muted-border-color);
+  border-radius: var(--pico-border-radius);
+}
+.slot.empty { border-style: dashed; color: var(--pico-muted-color); }
+.slot small { display: block; }
+.slot progress { height: .35rem; margin: .35rem 0 0; }
+.slot-key {
+  font-size: .72rem;
+  font-weight: 700;
+  letter-spacing: .06em;
+  text-transform: uppercase;
+  overflow-wrap: anywhere;
+  color: var(--pico-muted-color);
+}
+.slot-side { text-align: right; font-size: .9rem; }
+
+/* --- Requests per hour --- */
+.chart { display: flex; gap: 2px; height: 3.8rem; border-bottom: var(--pico-border-width) solid var(--pico-muted-border-color); }
+.hour { position: relative; flex: 1; display: flex; align-items: flex-end; }
+.hour i { width: 100%; background: var(--bar); border-radius: 4px 4px 0 0; }
+.hour:hover, .hour:focus { background: var(--pico-code-background-color); outline: 0; }
+.hour:hover::after, .hour:focus::after {
+  content: attr(data-tip);
+  position: absolute;
+  bottom: 102%;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 1;
+  padding: .2rem .5rem;
+  border-radius: var(--pico-border-radius);
+  background: var(--pico-contrast-background);
+  color: var(--pico-contrast-inverse);
+  font-size: .75rem;
+  white-space: nowrap;
+}
+.hour:nth-child(-n+6)::after { left: 0 !important; transform: none !important; }
+.hour:nth-last-child(-n+6)::after { left: auto !important; right: 0; transform: none !important; }
+.chart-axis { display: flex; justify-content: space-between; margin-bottom: .4rem; }
+
+/* --- Attention --- */
+.alarm, .red-blink { font-weight: bold; color: var(--bad); }
+.red-blink { animation: smooth-blink 1.2s linear infinite; }
+
+@keyframes smooth-blink {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0; }
 }
 
 /* --- Scan indicator (htmx lifecycle) --- */
@@ -90,59 +177,19 @@
   display: inline-flex;
   align-items: center;
   gap: .4rem;
+  margin-top: var(--gap);
   opacity: .45;
-  color: var(--pico-muted-color, currentColor);
+  color: var(--pico-muted-color);
   user-select: none;
 }
-
-#scan-indicator .dot {
-  width: .5rem;
-  height: .5rem;
-  border-radius: 50%;
-  background: currentColor;
-  opacity: .6;
-}
-
-/* htmx applies the request class to the indicator element while a request is in-flight */
-#scan-indicator.htmx-request {
-  opacity: 1;
-}
-
-#scan-indicator.htmx-request .dot {
-  animation: scan-pulse 1s infinite ease-in-out;
-}
+#scan-indicator .dot { margin: 0; background: currentColor; opacity: .6; }
+#scan-indicator.htmx-request { opacity: 1; }
+#scan-indicator.htmx-request .dot { animation: scan-pulse 1s infinite ease-in-out; }
 
 @keyframes scan-pulse {
   0%, 100% { transform: scale(1); opacity: .6; }
   50% { transform: scale(1.3); opacity: 1; }
 }
-
-/* Gentle occasional blink for the "scanning…" text (slow opacity pulse) */
-#scan-indicator small {
-  animation: scan-text-blink 3.2s ease-in-out infinite;
-}
-
-@keyframes scan-text-blink {
-  /* Spend most of the time near full opacity */
-  0%, 70%, 100% { opacity: 1; }
-  85% { opacity: 0.3; }
-}
-
-/* Respect reduced motion preferences: keep text steady */
 @media (prefers-reduced-motion: reduce) {
-  #scan-indicator small { animation: none; }
-  .red-blink { animation: none; }
-}
-
-/* Define the class */
-.red-blink {
-  color: #ff0000; /* Sets text color to red */
-  font-weight: bold;
-  animation: smooth-blink 1.2s linear infinite; /* Smooth continuous timeline */
-}
-
-/* Define the animation steps */
-@keyframes smooth-blink {
-  0%, 100% { opacity: 1; }  /* Fully visible at start and end */
-  50% { opacity: 0; }       /* Fully invisible halfway through */
+  #scan-indicator.htmx-request .dot, .red-blink { animation: none; }
 }

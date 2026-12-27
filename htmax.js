@@ -74,8 +74,8 @@ var htmx = (() => {
             for (let [key, val] of Object.entries(source)) {
                 if (['__proto__', 'constructor', 'prototype'].includes(key)) continue;
 
-                let sourceIsObject = val && typeof val === 'object' && !Array.isArray(val);
-                let targetIsObject = target[key] && typeof target[key] === 'object' && !Array.isArray(target[key]);
+                let sourceIsObject = val?.constructor === Object;
+                let targetIsObject = target[key]?.constructor === Object;
 
                 if (sourceIsObject && targetIsObject) {
                     HCON.merge(val, target[key]);
@@ -87,58 +87,43 @@ var htmx = (() => {
         },
     };
 
-    class ReqQ {
-        #c = null
-        #q = []
+    class RequestQueue {
+        #current = null
+        #queue = []
 
-        issue(ctx, queueStrategy) {
-            ctx.queueStrategy = queueStrategy
-            if (!this.#c) {
-                this.#c = ctx
-                return true
-            } else {
-                // Replace strategy OR current is abortable: abort current and issue new
-                if (queueStrategy === "replace" || (queueStrategy !== "abort" && this.#c.queueStrategy === "abort")) {
-                    this.#q.forEach(value => value.status = "dropped");
-                    this.#q = []
-                    this.#c.request?.abort?.();
-                    this.#c = ctx
-                    return true
-                } else if (queueStrategy === "queue all") {
-                    this.#q.push(ctx)
-                    ctx.status = "queued";
-                } else if (queueStrategy === "drop") {
-                    // ignore the request
-                    ctx.status = "dropped";
-                } else if (queueStrategy === "queue last") {
-                    this.#q.forEach(value => value.status = "dropped");
-                    this.#q = [ctx]
-                    ctx.status = "queued";
-                } else if (this.#q.length === 0 && queueStrategy !== "abort") {
-                    // default queue first
-                    this.#q.push(ctx)
-                    ctx.status = "queued";
-                } else {
-                    ctx.status = "dropped";
-                }
-                return false
+        /** Returns "run", "queued", or "dropped" */
+        admit(strategy, runRequest, abortRequest) {
+            if (!this.#current) {
+                this.#current = {strategy, abort: abortRequest}
+                return "run"
             }
+            if (strategy === "replace" || (strategy !== "abort" && this.#current.strategy === "abort")) {
+                this.#queue = []
+                this.#current.abort?.()
+                this.#current = {strategy, abort: abortRequest}
+                return "run"
+            }
+            if (strategy === "queue all") {
+                this.#queue.push(runRequest)
+            } else if (strategy === "queue last") {
+                this.#queue = [runRequest]
+            } else if (strategy !== "abort" && strategy !== "drop" && this.#queue.length === 0) {
+                // default queue first
+                this.#queue.push(runRequest)
+            } else {
+                return "dropped"
+            }
+            return "queued"
         }
 
-        finish() {
-            this.#c = null
-        }
-
-        next() {
-            return this.#q.shift()
+        continue(abortRequest) {
+            if (this.#current?.abort !== abortRequest) return
+            this.#current = null    // free current slot
+            this.#queue.shift()?.() // run next request
         }
 
         abort() {
-            this.#c?.request?.abort?.()
-        }
-
-        more() {
-            return this.#q?.length
+            this.#current?.abort?.()
         }
     }
 
@@ -148,24 +133,27 @@ var htmx = (() => {
         #extMethods = new Map();
         #approvedExt = '';
         #registeredExt = new Set();
+        _loc = window.location;  // mockable for testing
         #internalAPI;
         #Function = Function;
         #AsyncFunction = Object.getPrototypeOf(async function(){}).constructor;
         #ttPolicy = { createHTML: s => s, createScript: s => s };
         #actionSelector
         #boostSelector = "a,form";
-        #verbs = ["get", "post", "put", "patch", "delete"];
+        #verbs = ["get", "post", "put", "patch", "delete", "query"];
         #hxOnQuery
         #transitionQueue
         #historyAbort
+        #historyInitialized
         #processingTransition
 
         constructor() {
             this.#initHtmxConfig();
             this.#initRequestIndicatorCss();
-            this.#actionSelector = this.#prefixSelector('[hx-action],[hx-get],[hx-post],[hx-put],[hx-patch],[hx-delete]');
+            this.#actionSelector = this.#prefixSelector('[hx-action],[hx-get],[hx-post],[hx-put],[hx-patch],[hx-delete],[hx-query]');
             this.#hxOnQuery = new XPathEvaluator().createExpression(`.//*[@*[${this.#prefixes("hx-on").map(p => `starts-with(name(), "${p}")`).join(' or ')}]]`);
             this.#internalAPI = {
+                HCON,
                 attributeValue: this.#attributeValue.bind(this),
                 parseTriggerSpecs: this.#parseTriggerSpecs.bind(this),
                 determineMethodAndAction: this.#determineMethodAndAction.bind(this),
@@ -185,20 +173,16 @@ var htmx = (() => {
                 triggerHtmxEvent: this.#trigger.bind(this),
                 executeJavaScript: this.#executeJavaScript.bind(this)
             };
-            let init = () => {
-                this.#initHistoryHandling()
-                this.process(document.body)
-            };
+            let init = () => this.initialize();
             if (document.readyState === 'loading') {
                 document.addEventListener("DOMContentLoaded", init)
             } else {
-                // wait a tick so extensions can register
                 setTimeout(init)
             }
         }
 
         #initHtmxConfig() {
-            this.version = '4.0.0-beta5'
+            this.version = '4.0.2'
             this.config = {
                 logAll: false,
                 prefix: "data-hx-",
@@ -218,7 +202,8 @@ var htmx = (() => {
                 morphScanLimit: 10,
                 noSwap: [204, 304],
                 implicitInheritance: false,
-                defaultSettleDelay: 1
+                defaultSettleDelay: 1,
+                allowEmptySwapAfterOOB: false
             }
             let metaConfig = document.querySelector('meta[name="htmx-config"]');
             if (metaConfig) {
@@ -231,12 +216,14 @@ var htmx = (() => {
             if (this.config.includeIndicatorCSS !== false) {
                 let indicator = this.config.indicatorClass;
                 let request = this.config.requestClass;
-                let sheet = new CSSStyleSheet();
-                sheet.replaceSync(
-                    `.${indicator}{opacity:0;visibility: hidden} ` +
-                    `.${request} .${indicator}, .${request}.${indicator}{opacity:1;visibility: visible;transition: opacity 200ms ease-in}`
-                );
-                document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+                try {
+                    this.indicatorStyleSheet = new CSSStyleSheet();
+                    this.indicatorStyleSheet.replaceSync(
+                        `.${indicator}{opacity:0;visibility: hidden} ` +
+                        `.${request} .${indicator}, .${request}.${indicator}{opacity:1;visibility: visible;transition: opacity 200ms ease-in}`
+                    );
+                    document.adoptedStyleSheets.push(this.indicatorStyleSheet);
+                } catch {}
             }
         }
 
@@ -298,7 +285,7 @@ var htmx = (() => {
             return result;
         }
 
-        #attributeValue(elt, name, defaultVal, eltCollector) {
+        #attributeValue(elt, name, defaultVal, eltCollector, allowInheritance = this.config.implicitInheritance) {
             name = this.#maybeAdjustMetaCharacter(name);
             let inherited = this.#maybeAdjustMetaCharacter(":inherited");
             let append = this.#maybeAdjustMetaCharacter(":append");
@@ -306,7 +293,7 @@ var htmx = (() => {
             let val = this.#attr(elt, name) ?? this.#attr(elt, name + inherited);
             if (val != null) return eltCollector ? eltCollector(val, elt) : val;
 
-            let n1 = CSS.escape(this.config.implicitInheritance ? name : name + inherited);
+            let n1 = CSS.escape(allowInheritance ? name : name + inherited);
             let n2 = CSS.escape(name + inherited + append);
             let inheritSelector = this.#prefixSelector(`[${n1}],[${n2}]`);
             let appendName = this.#attrName(elt, name + append) ?? this.#attrName(elt, name + inherited + append);
@@ -315,7 +302,7 @@ var htmx = (() => {
                 let parent = elt.parentNode?.closest?.(inheritSelector);
                 if (eltCollector) eltCollector(appendValue, elt);
                 if (parent) {
-                    let parentVal = this.#attributeValue(parent, name, undefined, eltCollector);
+                    let parentVal = this.#attributeValue(parent, name, undefined, eltCollector, allowInheritance);
                     return parentVal ? (parentVal + "," + appendValue).replace(/[{}]/g, '') : appendValue;
                 }
                 return appendValue;
@@ -324,7 +311,7 @@ var htmx = (() => {
             let parent = elt.parentNode?.closest?.(inheritSelector);
             if (parent) {
                 val = this.#attributeValue(parent, name, undefined, eltCollector);
-                if (!eltCollector && val && this.config.implicitInheritance) {
+                if (!eltCollector && val && allowInheritance) {
                     this.#triggerExtensions(elt, "htmx:after:implicitInheritance", {elt, name, parent})
                 }
                 return val;
@@ -334,6 +321,8 @@ var htmx = (() => {
 
         #parseTriggerSpecs(spec) {
             return HCON.split(spec).flatMap(s => {
+                // support `every 1s [cond]` by moving it next to `every`
+                s = s.replace(/^\s*every\s+(\S+?)\s*(\[[^\]]*\])/, 'every$2 $1');
                 let [,name,rest] = s.match(/^\s*(\S+\[[^\]]*\]|\S+)\s*(.*?)\s*$/) ?? [];
                 if (!name) return [];  // skip empty/whitespace-only tokens
                 if (/\[[^\]]*$/.test(name)) throw "unterminated:" + name;  // e.g. click[ctrlKey
@@ -342,34 +331,23 @@ var htmx = (() => {
         }
 
         #determineMethodAndAction(elt, evt) {
-            if (this.#isBoosted(elt)) {
-                return this.#boostedMethodAndAction(elt, evt)
-            } else {
-                let method = this.#attributeValue(elt, "hx-method") || "GET"
-                let action = this.#attributeValue(elt, "hx-action");
-                if (!action) {
-                    for (let verb of this.#verbs) {
-                        let verbAction = this.#attributeValue(elt, "hx-" + verb);
-                        if (verbAction != null) {
-                            action = verbAction;
-                            method = verb;
-                            break;
-                        }
+            let method = this.#attributeValue(elt, "hx-method");
+            let action = this.#attributeValue(elt, "hx-action", undefined, undefined, false);
+            if (!action) {
+                for (let verb of this.#verbs) {
+                    let verbAction = this.#attributeValue(elt, "hx-" + verb, undefined, undefined, false);
+                    if (verbAction != null) {
+                        action = verbAction;
+                        method = verb;
+                        break;
                     }
                 }
-                method = method.toUpperCase()
-                return {action, method}
             }
-        }
-
-        #boostedMethodAndAction(elt, evt) {
-            if (elt.matches("a")) {
-                return {action: elt.getAttribute("href"), method: "GET"}
-            } else {
-                let action = evt.submitter?.getAttribute?.("formAction") || elt.getAttribute("action");
-                let method = evt.submitter?.getAttribute?.("formMethod") || elt.getAttribute("method") || "GET";
-                return {action, method: method.toUpperCase()}
+            if (this.#isBoosted(elt)) {
+                action ||= evt.submitter?.getAttribute?.("formAction") || elt.getAttribute(elt.matches("a") ? "href" : "action");
             }
+            method ||= evt.submitter?.getAttribute?.("formmethod") || elt.getAttribute("method") || "GET";
+            return {action, method: method.toUpperCase()};
         }
 
         #htmxProp(elt) {
@@ -390,7 +368,6 @@ var htmx = (() => {
                 htmxProp.initialized = true;
                 htmxProp.eventHandler = this.#createHtmxEventHandler(elt);
                 this.#initializeTriggers(elt);
-                this.#initializeAbortListener(elt)
                 this.#trigger(elt, "htmx:after:init", {}, true)
             }
         }
@@ -423,7 +400,7 @@ var htmx = (() => {
                 transition: this.config.transitions,
                 confirm: this.#attributeValue(sourceElement, "hx-confirm"),
                 request: {
-                    validate: "true" === this.#attributeValue(sourceElement, "hx-validate", sourceElement.matches('form') && !sourceElement.noValidate && !sourceEvent.submitter?.formNoValidate ? "true" : "false"),
+                    validate: "true" === this.#attributeValue(sourceElement, "hx-validate", sourceElement.matches('form') && !sourceElement.noValidate && !sourceEvent.submitter?.formNoValidate ? "true" : "false", undefined, false),
                     action: fullAction,
                     anchor,
                     method,
@@ -439,15 +416,14 @@ var htmx = (() => {
                 HCON.merge(sourceElement._htmx.boosted, ctx);
             }
             ctx.target = this.#resolveTarget(sourceElement, ctx.target);
-            ctx.request.headers["HX-Request-Type"] = (ctx.target === document.body || ctx.select) ? "full" : "partial";
             if (ctx.target) {
                 ctx.request.headers["HX-Target"] = this.#buildIdentifier(ctx.target);
             }
 
             // Apply hx-config overrides
-            let configAttr = this.#attributeValue(sourceElement, "hx-config");
-            if (configAttr) {
-                HCON.merge(configAttr, ctx.request);
+            let hxConfig = this.#attributeValue(sourceElement, "hx-config");
+            if (hxConfig) {
+                HCON.merge(hxConfig, ctx.request);
                 ctx.request.mode = this.config.mode;  // mode is security-sensitive, never allow per-element override
             }
             return ctx;
@@ -537,7 +513,7 @@ var htmx = (() => {
             })
 
             if (!this.#trigger(elt, "htmx:config:request", {ctx: ctx})) return
-            if (!this.#verbs.includes(ctx.request.method.toLowerCase())) return
+            if (ctx.request.method === 'DIALOG') return
 
             let javascriptContent = this.#extractJavascriptContent(ctx.request.action);
             if (javascriptContent != null) {
@@ -572,13 +548,20 @@ var htmx = (() => {
             let elt = ctx.sourceElement
             let syncStrategy = this.#determineSyncStrategy(elt);
             let requestQueue = this.#getRequestQueue(elt);
+            this.#initializeAbortListener(elt);
 
-            if (!requestQueue.issue(ctx, syncStrategy)) return
+            let abortRequest = () => ctx.request?.abort?.()
+
+            if (requestQueue.admit(
+                syncStrategy,
+                () => this.#issueRequest(ctx), // run when ready
+                abortRequest                  // abort if replaced
+            ) !== "run") return
 
             ctx.status = "issuing"
+            ctx.indicators ??= [];
+            ctx.disabledElements ??= [];
 
-            let indicators = [];
-            let disableElements = [];
             try {
                 // Handle confirmation
                 if (ctx.confirm) {
@@ -594,10 +577,12 @@ var htmx = (() => {
 
                 // initialize timeout & indicators after confirmation
                 this.#initTimeout(ctx);
-                indicators = this.#showIndicators(elt);
-                disableElements = this.#disableElements(elt);
+                this.#showIndicators(ctx);
+                this.#disableElements(ctx);
 
                 ctx.fetch ||= window.fetch.bind(window)
+                // Set HX-Request-Type based on final target/select (after all modifications)
+                ctx.request.headers["HX-Request-Type"] = (ctx.target === document.body || ctx.select) ? "full" : "partial";
                 if (!this.#trigger(elt, "htmx:before:request", {ctx})) return;
 
                 let response = await ctx.fetch(ctx.request.action, ctx.request);
@@ -625,6 +610,7 @@ var htmx = (() => {
                     if (ctx.hx.retarget) ctx.target = ctx.hx.retarget;   // HX-Retarget
                     if (ctx.hx.reswap) ctx.swap = ctx.hx.reswap;       // HX-Reswap
                     if (ctx.hx.reselect) ctx.select = ctx.hx.reselect; // HX-Reselect
+                    if (ctx.target?.isConnected === false) return; // prevent swap and side effects if target just got removed
                     ctx.status = "response received";
                     this.#handleStatusCodes(ctx);
                     await this.swap(ctx);
@@ -633,25 +619,27 @@ var htmx = (() => {
 
             } catch (error) {
                 ctx.status = "error: " + error;
-                this.#trigger(elt, "htmx:error", {ctx, error})
+                if (error?.name !== 'AbortError' || ctx.request.signal.reason === 'timeout') this.#trigger(elt, "htmx:error", {ctx, error})
             } finally {
+                // An extension that took over the response reports when it has
+                // finished delivering. Undefined for a normal request.
+                await ctx.extensionPromise?.catch(() => {});
                 clearTimeout(ctx.requestTimeout);
+                if (ctx.hx?.trigger) { // HX-Trigger
+                    this.#handleTriggerHeader(ctx.hx.trigger, ctx.sourceElement);
+                }
                 this.#trigger(elt, "htmx:finally:request", {ctx})
                 if (!ctx.keepIndicators) {
-                    this.#hideIndicators(indicators);
-                    this.#enableElements(disableElements);
+                    this.#hideIndicators(ctx.indicators);
+                    this.#enableElements(ctx.disabledElements);
                 }
 
-                requestQueue.finish()
-                if (requestQueue.more()) {
-                    // intentionally not awaited — #issueRequest has its own try/catch
-                    this.#issueRequest(requestQueue.next())
-                }
+                requestQueue.continue(abortRequest)
             }
         }
 
         // Extract HX-* response headers into ctx.hx
-        // Maps: HX-Trigger → ctx.hx.trigger, HX-Push-Url → ctx.hx.pushurl, etc.
+        // Maps: HX-Trigger -> ctx.hx.trigger, HX-Push-Url -> ctx.hx.pushurl, etc.
         #extractHxHeaders(ctx) {
             ctx.hx = {}
             for (let [k, v] of ctx.response.raw.headers) {
@@ -664,25 +652,25 @@ var htmx = (() => {
         // Handle response headers that abort normal swap processing.
         // Returns true if the response was fully handled by a header.
         #handleHeadersAndMaybeReturnEarly(ctx) {
-            if (ctx.hx.trigger) { // HX-Trigger
-                this.#handleTriggerHeader(ctx.hx.trigger, ctx.sourceElement);
-            }
             if (ctx.hx.refresh === 'true') { // HX-Refresh
-                location.reload();
+                this._loc.reload();
                 return true
             }
             if (ctx.hx.redirect) { // HX-Redirect
-                location.href = ctx.hx.redirect;
+                this._loc.href = ctx.hx.redirect;
                 return true
             }
             if (ctx.hx.location) { // HX-Location
                 let path = ctx.hx.location, opts = {};
-                if (path[0] === '{' || /[\s,]/.test(path)) {
-                    opts = HCON.parse(path);
+                let parsed = HCON.parse(path);
+                if (path[0] === '{' || parsed.path != null) {
+                    opts = parsed;
                     path = opts.path;
                     delete opts.path;
                 }
-                opts.push ??= 'true';
+                if (opts.push == null && opts.replace == null) opts.push = 'true';
+                opts.indicators = ctx.indicators;
+                opts.disabledElements = ctx.disabledElements;
                 this.ajax('GET', path, opts);
                 return true
             }
@@ -693,27 +681,27 @@ var htmx = (() => {
                 ? this.parseInterval(ctx.request.timeout)
                 : this.config.defaultTimeout;
             if (timeout) {
-                ctx.requestTimeout = setTimeout(() => ctx.request?.abort?.(), timeout);
+                ctx.requestTimeout = setTimeout(() => ctx.request?.abort?.('timeout'), timeout);
             }
         }
 
         #determineSyncStrategy(elt) {
-            let syncValue = this.#attributeValue(elt, "hx-sync");
-            if (!syncValue) return "queue first";
-            let strategy = syncValue.split(":").pop().trim();
+            let hxSync = this.#attributeValue(elt, "hx-sync");
+            if (!hxSync) return "queue first";
+            let strategy = hxSync.split(":").pop().trim();
             return /^(drop|abort|replace|queue)/.test(strategy) ? strategy : "queue first";
         }
 
         #getRequestQueue(elt) {
-            let syncValue = this.#attributeValue(elt, "hx-sync");
+            let hxSync = this.#attributeValue(elt, "hx-sync");
             let syncElt = elt
-            if (syncValue) {
-                let selector = syncValue.includes(":")
-                    ? syncValue.slice(0, syncValue.lastIndexOf(":")).trim()
-                    : (/^(drop|abort|replace|queue)/.test(syncValue) ? null : syncValue);
+            if (hxSync) {
+                let selector = hxSync.includes(":")
+                    ? hxSync.slice(0, hxSync.lastIndexOf(":")).trim()
+                    : (/^(drop|abort|replace|queue)/.test(hxSync) ? null : hxSync);
                 if (selector) syncElt = this.#findOrWarn(elt, selector, "hx-sync") || elt;
             }
-            return this.#htmxState(syncElt).rq ||= new ReqQ()
+            return this.#htmxState(syncElt).rq ||= new RequestQueue()
         }
 
         #isModifierKeyClick(evt) {
@@ -744,13 +732,11 @@ var htmx = (() => {
         }
 
         #initializeTriggers(elt, initialHandler = elt._htmx.eventHandler) {
-            let specString = this.#attributeValue(elt, "hx-trigger");
-            if (!specString) {
-                specString = elt.matches("form") ? "submit" :
-                    elt.matches("input:not([type=button]):not([type=submit]),select,textarea") ? "change" :
-                        "click";
-            }
-            this.#onTrigger(elt, specString, initialHandler)
+            let hxTrigger = this.#attributeValue(elt, "hx-trigger", undefined, undefined, false);
+            let trigger = hxTrigger || (elt.matches("form") ? "submit" :
+                elt.matches("input:not([type=button]):not([type=submit]),select,textarea") ? "change" :
+                    "click");
+            this.#onTrigger(elt, trigger, initialHandler)
         }
 
         // Wire up event listeners with full modifier support (once, prevent, stop,
@@ -773,6 +759,15 @@ var htmx = (() => {
                 let inner = (evt) => {
                     if (spec.halt || spec.prevent) evt.preventDefault();
                     if (spec.halt || spec.stop || spec.consume) evt.stopPropagation();
+                    if (spec.changed) {
+                        let values = this.#htmxState(elt).changedValues ??= new WeakMap();
+                        let target = evt.target;
+                        if (!['checkbox', 'radio'].includes(target?.type)) {
+                            let value = target?.value;
+                            if (values.has(target) && values.get(target) === value) return;
+                            values.set(target, value);
+                        }
+                    }
                     if (spec.once) {
                         for (let info of spec.listeners) info.fromElt.removeEventListener(info.eventName, info.handler, info);
                     }
@@ -807,24 +802,20 @@ var htmx = (() => {
 
                 // Guarded: pre-timing checks that determine if event should proceed
                 spec.handler = (evt) => {
+                    if (this.#shouldCancel(evt)) evt.preventDefault();
                     if (spec.from === 'self' && evt.target !== elt) return;
                     if (spec.from === 'outside' && elt.contains(evt.target)) return;
                     if (spec.target && !evt.target?.matches?.(spec.target)) return;
-                    if (spec.changed) {
-                        let values = spec.values ??= new WeakMap();
-                        let changed = false;
-                        for (let fromElt of fromElts) {
-                            if (values.get(fromElt) !== fromElt.value) {
-                                changed = true;
-                                values.set(fromElt, fromElt.value);
-                            }
-                        }
-                        if (!changed) return;
-                    }
                     if (filter) {
-                        if (this.#shouldCancel(evt)) evt.preventDefault();
-                        let evtArgs = {}; for (let k in evt) evtArgs[k] = evt[k];
+                        let evtArgs = {}; for (let k in evt) if (/^[a-z]+$/i.test(k)) evtArgs[k] = evt[k];
                         if (!this.#executeJavaScript(elt, evtArgs, filter, true, false)) return;
+                    }
+                    // a new trigger replaces any pending delayed or throttled trigger from the same hx-trigger value
+                    if (eventName !== 'every') {
+                        for (let other of specs) {
+                            clearTimeout(other.timeout);
+                            other.throttledEvent = null;
+                        }
                     }
                     timed(evt);
                 };
@@ -838,14 +829,14 @@ var htmx = (() => {
                     spec.observer = new IntersectionObserver((entries) => {
                         for (let i = 0; i < entries.length; i++) {
                             if (entries[i].isIntersecting) {
-                                this.trigger(elt, 'intersect', {}, false);
+                                this.trigger(entries[i].target, 'intersect', {}, false);
                                 if (isRevealed) spec.observer.disconnect();
                                 break;
                             }
                         }
                     }, observerOptions);
                     eventName = 'intersect';
-                    spec.observer.observe(elt);
+                    for (let fromElt of fromElts) spec.observer.observe(fromElt);
                 }
 
                 // Every: set up interval
@@ -917,18 +908,20 @@ var htmx = (() => {
             return bound;
         }
 
-        #executeJavaScript(thisArg, obj, code, expression = true, isAsync = true) {
+        #executeJavaScript(thisArg, obj, code, expression = true, isAsync = true, compile = false) {
             let args = {}
             Object.assign(args, this.#apiMethods(thisArg))
             let scope = {};
-            this.#triggerExtensions(thisArg, "htmx:scope", { scope });
+            let detail = { scope, code };
+            this.#triggerExtensions(thisArg, "htmx:scope", detail);
+            code = detail.code;
             Object.assign(args, scope);
             Object.assign(args, obj)
             let keys = Object.keys(args);
             let values = Object.values(args);
             let FunctionConstructor = isAsync ? this.#AsyncFunction : this.#Function;
             let func = new FunctionConstructor(...keys, expression ? `return (${code})` : code);
-            return func.call(thisArg, ...values);
+            return compile ? () => func.call(thisArg, ...values) : func.call(thisArg, ...values);
         }
 
         /**
@@ -967,15 +960,13 @@ var htmx = (() => {
         }
 
         #maybeBoost(elt) {
-            let boostValue = this.#attributeValue(elt, "hx-boost");
-            if (boostValue && boostValue !== "false" && this.#shouldBoost(elt) && this.#trigger(elt, "htmx:before:init", {}, true)) {
+            let hxBoost = this.#attributeValue(elt, "hx-boost");
+            if (hxBoost && hxBoost !== "false" && this.#shouldBoost(elt) && this.#trigger(elt, "htmx:before:init", {}, true)) {
                 let htmxProp = this.#htmxProp(elt);
                 htmxProp.initialized = true;
                 htmxProp.eventHandler = this.#createHtmxEventHandler(elt);
-                htmxProp.boosted = boostValue;
-                let eventName = elt.matches('a') ? 'click' : 'submit';
-                elt._htmx.listeners.push({fromElt: elt, eventName, handler: elt._htmx.eventHandler});
-                elt.addEventListener(eventName, elt._htmx.eventHandler);
+                htmxProp.boosted = hxBoost;
+                this.#initializeTriggers(elt);
                 this.#trigger(elt, "htmx:after:init", {}, true)
             }
         }
@@ -1082,7 +1073,7 @@ var htmx = (() => {
             }
 
             if (!title) {
-                let titleElt = fragment.querySelector('title:not(svg title)');
+                let titleElt = [...fragment.querySelectorAll('title')].find(t => !t.closest('svg'));
                 if (titleElt) {
                     title = titleElt.textContent;
                     titleElt.remove();
@@ -1099,16 +1090,16 @@ var htmx = (() => {
 
         #createOOBTask(tasks, elt, oobValue, sourceElement) {
             let targetSelector = elt.id ? '#' + CSS.escape(elt.id) : null;
-            if (oobValue !== 'true' && oobValue && !oobValue.includes(' ')) {
-                [oobValue, targetSelector = targetSelector] = oobValue.split(/:(.*)/);
-            }
+            // if oobValue is in "swapStyle:selector" form (no space before colon), split it; otherwise treat as HCON
+            let [, style, sel] = oobValue.match(/^(\S+):(.+)/) ?? [];
+            if (style) [oobValue, targetSelector] = [style, sel || targetSelector];
             if (oobValue === 'true' || !oobValue) oobValue = 'outerHTML';
 
             let swapSpec = this.#parseSwapSpec(oobValue);
             targetSelector = swapSpec.target || targetSelector;
             swapSpec.strip ??= !swapSpec.style.startsWith('outer');
             if (!targetSelector) return;
-            let targets = [...document.querySelectorAll(targetSelector)];
+            let targets = this.#findAllExt(sourceElement, targetSelector);
             for (let target of targets) {
                 let fragment = document.createDocumentFragment();
                 fragment.append(elt.cloneNode(true));
@@ -1170,7 +1161,9 @@ var htmx = (() => {
                     if (targetSelector) {
                         this.#processScripts(templateElt.content);
                         let swapSpec = this.#parseSwapSpec(this.#attr(templateElt, 'hx-swap') || this.config.defaultSwap);
-                        for (let target of document.querySelectorAll(targetSelector)) {
+                        if (swapSpec.ignoreTitle) ctx.title = null;
+                        let targets = this.#findAllExt(ctx.sourceElement, targetSelector);
+                        for (let target of targets.length ? targets : [null]) {
                             tasks.push({
                                 type: 'partial',
                                 fragment: templateElt.content.cloneNode(true),
@@ -1207,9 +1200,14 @@ var htmx = (() => {
             }
         }
 
+        // window and document have no scrollTop or scrollIntoView, so use the document's scrolling element
+        #normalizeScrollTarget(target) {
+            return target === window || target === document ? document.scrollingElement : target;
+        }
+
         #handleScroll(swapSpec, target) {
             if (swapSpec.scroll) {
-                let scrollTarget = swapSpec.scrollTarget ? this.#findExt(swapSpec.scrollTarget) : target;
+                let scrollTarget = swapSpec.scrollTarget ? this.#normalizeScrollTarget(this.#findExt(target, swapSpec.scrollTarget)) : target;
                 if (scrollTarget) {
                     if (swapSpec.scroll === 'top') {
                         scrollTarget.scrollTop = 0;
@@ -1219,8 +1217,8 @@ var htmx = (() => {
                 }
             }
             if (swapSpec.show === 'top' || swapSpec.show === 'bottom') {
-                let showTarget = swapSpec.showTarget ? this.#findExt(swapSpec.showTarget) : target;
-                showTarget?.scrollIntoView(swapSpec.show === 'top')
+                let showTarget = swapSpec.showTarget ? this.#normalizeScrollTarget(this.#findExt(target, swapSpec.showTarget)) : target;
+                showTarget?.scrollIntoView?.(swapSpec.show === 'top')
             }
         }
 
@@ -1249,9 +1247,26 @@ var htmx = (() => {
         // Public JS API
         //============================================================================================
 
+        initialize() {
+            if (this.config.history && !this.#historyInitialized) {
+                this.#historyInitialized = true;
+                /* c8 ignore next 2 */
+                const ffVer = navigator.userAgent.match(/Firefox\/(\d+)/)?.[1];
+                if (window.navigation && (!ffVer || +ffVer >= 159)) {
+                    navigation.addEventListener('navigate', (event) => {
+                        if (event.navigationType === 'traverse' && event.canIntercept && !event.hashChange)
+                            event.intercept({handler: () => this.#restoreHistory()});
+                    });
+                /* c8 ignore next 3 */
+                } else {
+                    window.addEventListener('popstate', (event) => this.#restoreHistory(event.state));
+                }
+            }
+            this.process(document.body);
+        }
+
         async swap(ctx) {
             try {
-                this.#handleHistoryUpdate(ctx);
                 let {fragment, title} = this.#makeFragment(ctx.text);
                 ctx.title = title;
                 let tasks = [];
@@ -1261,8 +1276,12 @@ var htmx = (() => {
                 let partialTasks = this.#processPartials(fragment, ctx);
                 tasks.push(...oobTasks, ...partialTasks);
 
-                // Process main swap first
-                let mainSwap = this.#processMainSwap(ctx, fragment, partialTasks);
+                // Determine if empty swap should be prevented
+                // partials always prevent; oob prevents by default unless config.allowEmptySwapAfterOOB is true
+                let hasPartials = partialTasks.length || (oobTasks.length && !this.config.allowEmptySwapAfterOOB);
+
+                // Process main swap
+                let mainSwap = this.#processMainSwap(ctx, fragment, hasPartials);
                 if (mainSwap) {
                     tasks.unshift(mainSwap);
                 }
@@ -1270,6 +1289,8 @@ var htmx = (() => {
                 if(!this.#trigger(ctx.sourceElement, "htmx:before:swap", {ctx, tasks})){
                     return
                 }
+
+                this.#handleHistoryUpdate(ctx);
 
                 let swapPromises = [];
                 let transitionTasks = [];
@@ -1288,28 +1309,34 @@ var htmx = (() => {
                             await this.#insertContent(task, false)
                         }
                     }
-                    swapPromises.push(this.#submitTransitionTask(tasksWrapper));
+                    swapPromises.push(this.#submitTransitionTask(tasksWrapper, ctx));
                 }
 
                 await Promise.all(swapPromises);
 
+                if (!ctx.sourceElement?.isConnected && mainSwap?.target?.isConnected) {
+                    ctx.sourceElement = mainSwap.target;
+                }
+
                 this.#trigger(ctx.sourceElement, "htmx:after:swap", {ctx});
-                if (ctx.title && !mainSwap?.swapSpec?.ignoreTitle) document.title = ctx.title;
+                if (ctx.title && ctx.swap !== 'none') document.title = ctx.title;
                 this.#handleAnchorScroll(ctx);
             } finally {
-                this.#trigger(ctx.sourceElement, "htmx:swap:finally", {ctx});
+                this.#trigger(ctx.sourceElement, "htmx:finally:swap", {ctx});
             }
         }
 
-        #processMainSwap(ctx, fragment, partialTasks) {
+        #processMainSwap(ctx, fragment, hasPartials) {
             // Create main task if needed
             let swapSpec = this.#parseSwapSpec(ctx.swap || this.config.defaultSwap);
-            // skip main swap if fragment is empty after hx-partial removal but respect empty modifier
+            if (swapSpec.ignoreTitle) ctx.title = null;
+            // skip main swap if fragment is empty after partial/oob removal
+            // swapEmpty modifier can override; default: skip if hasPartials
             if (
                 swapSpec.style === 'delete' ||    // delete always runs regardless of content
-                fragment.childElementCount > 0 || // or fragment has elements
+                (fragment.querySelector('body') || fragment).childElementCount > 0 || // or fragment has elements
                 fragment.textContent.trim() ||    // or fragment has text
-                (swapSpec.swapEmpty ?? this.config.defaultSwapEmpty ?? !partialTasks.length) // swapEmpty:true/false overrides, default: allow if no partials
+                (swapSpec.swapEmpty ?? !hasPartials)
             ) {
                 if (ctx.select) {
                     let selected = fragment.querySelectorAll(ctx.select);
@@ -1342,10 +1369,11 @@ var htmx = (() => {
             }
             let swapStyle = swapSpec.style;
             if (swapStyle === 'none') return;
-            // full-page response: fragment has a <body> wrapper — upgrade outerHTML to outerSync, strip for everything else
+            // Body fragment: strip wrapper unless outer* swap on document.body
             if (fragment.firstElementChild?.tagName === 'BODY') {
-                if (swapStyle === 'outerHTML') swapStyle = 'outerSync';
-                else if (!swapStyle.startsWith('outer')) swapSpec.strip = true;
+                const keepBody = target === document.body && swapStyle.startsWith('outer')
+                if (keepBody && swapStyle === 'outerHTML') swapStyle = 'outerSync'
+                swapSpec.strip ??= !keepBody
             }
             if (swapSpec.strip && fragment.firstElementChild) {
                 fragment = document.createDocumentFragment();
@@ -1398,7 +1426,7 @@ var htmx = (() => {
                         this.#insertNodes(parentNode, target, fragment);
                         this.#cleanup(target)
                         parentNode.removeChild(target);
-                        target = newContent[0] || parentNode
+                        target = newContent.find(node => node.nodeType === 1) || parentNode
                     }
                 } else if (swapStyle === 'outerSync') {
                     this.#copyAttributes(target, fragment.firstElementChild);
@@ -1445,6 +1473,7 @@ var htmx = (() => {
             } finally {
                 this.#removeClass(target, "htmx-swapping")
             }
+            task.target = target;
             this.#restorePreservedElements(pantry);
             if (focusInfo && !focusInfo.elt.matches(':focus')) {
                 let newElt = document.getElementById(focusInfo.elt.id);
@@ -1564,39 +1593,33 @@ var htmx = (() => {
                 composed: true
             });
             let target = on?.isConnected ? on : document;
-            let result = !detail.cancelled && target.dispatchEvent(evt);
+            let result = !detail?.cancelled && target.dispatchEvent(evt);
             return result
         }
-        ajax(verb, path, context) {
-            // Normalize context to object
-            if (!context || context instanceof Element || typeof context === 'string') {
-                context = {target: context};
+        ajax(verb, path, options) {
+            // Normalize options to object
+            if (!options || options instanceof Element || typeof options === 'string') {
+                options = {target: options};
             }
 
-            let sourceElt = typeof context.source === 'string' ?
-                document.querySelector(context.source) : context.source;
+            let sourceElt = typeof options.source === 'string' ?
+                document.querySelector(options.source) : options.source;
 
             // If source selector was provided but didn't match, reject
-            if (typeof context.source === 'string' && !sourceElt) {
+            if (typeof options.source === 'string' && !sourceElt) {
                 return Promise.reject(new Error('Source not found'));
             }
 
-            // Resolve explicit target if provided; otherwise #createRequestContext
-            // will resolve from hx-target on the source element
-            if (context.target) {
-                let target = this.#resolveTarget(document.body, context.target);
-                if (!target) {
-                    return Promise.reject(new Error('Target not found'));
-                }
-                sourceElt ||= target;
-            }
             sourceElt ||= document.body;
 
-            let ctx = this.#createRequestContext(sourceElt, context.event || {});
-            Object.assign(ctx, context);
-            if (context.target) ctx.target = this.#resolveTarget(document.body, context.target);
+            let ctx = this.#createRequestContext(sourceElt, options.event || {});
+            Object.assign(ctx, options);
+            if (options.target) {
+                ctx.target = this.#resolveTarget(document.body, options.target);
+                if (!ctx.target) return Promise.reject(new Error('Target not found'));
+            }
             Object.assign(ctx.request, {action: path, method: verb.toUpperCase()});
-            if (context.headers) Object.assign(ctx.request.headers, context.headers);
+            if (options.headers) Object.assign(ctx.request.headers, options.headers);
 
             return this.#handleTriggerEvent(ctx);
         }
@@ -1605,22 +1628,9 @@ var htmx = (() => {
         // History Support
         //============================================================================================
 
-        #initHistoryHandling() {
-            if (!this.config.history) return;
-            if (!history.state) {
-                history.replaceState({htmx: true}, '', location.href);
-            }
-            window.addEventListener('popstate', (event) => {
-                if (event.state && event.state.htmx) {
-                    this.#historyAbort?.abort();
-                    this.#restoreHistory();
-                }
-            });
-        }
-
         #pushUrlIntoHistory(path) {
             if (!this.config.history) return;
-            history.pushState({htmx: true}, '', path);
+             history.pushState({htmx: true}, '', path);
             this.#trigger(document, "htmx:after:history:push", {path});
         }
 
@@ -1630,15 +1640,19 @@ var htmx = (() => {
             this.#trigger(document, "htmx:after:history:replace", {path});
         }
 
-        #restoreHistory(path) {
+        async #restoreHistory(state, path) {
+            await this.timeout(1);
+            state ??= history.state;
+            if (!state?.htmx) return;
+            this.#historyAbort?.abort();
             path = path || location.pathname + location.search;
             let historyElt = document.querySelector(this.#prefixSelector('[hx-history-elt]')) || document.body;
             if (this.#trigger(document, "htmx:before:history:restore", {path, cacheMiss: true})) {
                 if (this.config.history === "reload") {
-                    location.reload();
+                    this._loc.reload();
                 } else {
                     this.#historyAbort = new AbortController();
-                    this.ajax('GET', path, {
+                    return this.ajax('GET', path, {
                         target: historyElt,
                         swap: 'outerSync',
                         select: historyElt !== document.body ? this.#prefixSelector('[hx-history-elt]') : undefined,
@@ -1684,6 +1698,10 @@ var htmx = (() => {
         }
 
         #handleHistoryUpdate(ctx) {
+            if (!this.config.history) return;
+            // Stamp the current entry on the first htmx swap after a fresh page load,
+            // so back traversals to this page are interceptable.
+            if (!history.state?.htmx) history.replaceState({htmx: true}, '', location.href);
             let action = this.#resolveHistoryAction(ctx);
             if (!action) return;
 
@@ -1737,20 +1755,22 @@ var htmx = (() => {
             }
         }
 
-        #showIndicators(elt) {
-            let indicatorsSelector = this.#attributeValue(elt, "hx-indicator");
+        #showIndicators(ctx) {
+            let elt = ctx.sourceElement;
+            let hxIndicator = this.#attributeValue(elt, "hx-indicator");
             let indicatorElements;
-            if (!indicatorsSelector) {
-                indicatorElements = [elt]
+            if (!hxIndicator) {
+                if (elt === document.body) return;
+                indicatorElements = [elt];
             } else {
-                indicatorElements = this.#findAllExt(elt, indicatorsSelector, "hx-indicator");
+                indicatorElements = this.#findAllExt(elt, hxIndicator, "hx-indicator");
             }
             for (const indicator of indicatorElements) {
+                ctx.indicators.push(indicator);
                 let s = this.#htmxState(indicator);
                 s.rc = (s.rc || 0) + 1;
-                this.#addClass(indicator, this.config.requestClass)
+                this.#addClass(indicator, this.config.requestClass);
             }
-            return indicatorElements
         }
 
         #hideIndicators(indicatorElements) {
@@ -1763,18 +1783,16 @@ var htmx = (() => {
             }
         }
 
-        #disableElements(elt) {
-            let disabledSelector = this.#attributeValue(elt, "hx-disable");
-            let disabledElements = []
-            if (disabledSelector) {
-                disabledElements = this.#findAllExt(elt, disabledSelector, "hx-disable");
-                for (let indicator of disabledElements) {
-                    let s = this.#htmxState(indicator);
+        #disableElements(ctx) {
+            let elt = ctx.sourceElement;
+            let hxDisable = this.#attributeValue(elt, "hx-disable");
+            if (!hxDisable) return;
+            for (let el of this.#findAllExt(elt, hxDisable, "hx-disable")) {
+                    ctx.disabledElements.push(el);
+                    let s = this.#htmxState(el);
                     s.dc = (s.dc || 0) + 1;
-                    indicator.disabled = true
-                }
+                    el.disabled = true;
             }
-            return disabledElements
         }
 
         #enableElements(disabledElements) {
@@ -1789,20 +1807,23 @@ var htmx = (() => {
 
         #collectFormData(elt, form, submitter, validate, isGet) {
             if (validate && form && !form.reportValidity()) return
-            
+
+            // treat a named submit button that owns hx-post as its own submitter (#4073)
+            submitter ??= (form && elt.type === 'submit') ? elt : null;
+
             let formData = form ? new FormData(form) : new FormData()
             let included = form ? new Set(form.elements) : new Set()
             if (!form) {
                 if (validate && elt.reportValidity && !elt.reportValidity()) return
                 this.#addInputValues(elt, included, formData, isGet);
             }
-            if (submitter && submitter.name) {
+            if (submitter?.name) {
                 formData.append(submitter.name, submitter.value)
                 included.add(submitter);
             }
-            let includeSelector = this.#attributeValue(elt, "hx-include");
-            if (includeSelector) {
-                for (let node of this.#findAllExt(elt, includeSelector)) {
+            let hxInclude = this.#attributeValue(elt, "hx-include");
+            if (hxInclude) {
+                for (let node of this.#findAllExt(elt, hxInclude)) {
                     if (validate && node.reportValidity && !node.reportValidity()) return
                     this.#addInputValues(node, included, formData);
                 }
@@ -1813,44 +1834,50 @@ var htmx = (() => {
         #addInputValues(elt, included, formData, isGet) {
             let tag = elt.tagName;
             let inputs = [];
-            if (tag === 'BUTTON') {
-                inputs = [elt]; // buttons only send own value, never collect children
-            } else if (['INPUT', 'SELECT', 'TEXTAREA', 'FIELDSET'].includes(tag) || !isGet) {
-                inputs = this.#queryEltAndDescendants(elt, 'input, select, textarea');
+            if (tag === 'BUTTON' || tag.includes('-')) {
+                inputs = [elt]; // send own value only, never collect children
+            } else if (['INPUT', 'SELECT', 'TEXTAREA', 'FIELDSET'].includes(tag) || (!isGet && elt !== document.body)) {
+                inputs = this.#queryEltAndDescendants(elt, '[name]:not(button)');
             }
-            // GET on non-form-control containers (div, etc.) sends nothing — use hx-include for explicit inclusion
+            // GET on non-form-control containers sends nothing; POST on body sends nothing; use hx-include for explicit inclusion
 
             for (let input of inputs) {
-                if (!input.name || input.matches(':disabled') || included.has(input)) continue;
+                let name = input.name || input.getAttribute?.('name');
+                if (!name || input.matches(':disabled') || included.has(input)) continue;
                 included.add(input);
 
                 let type = input.type;
-                if (type === 'checkbox' || type === 'radio') {
+                if (type === 'checkbox' || type === 'radio' || (input.tagName !== 'INPUT' && 'checked' in input)) {
                     // Only add if checked
                     if (input.checked) {
-                        formData.append(input.name, input.value);
+                        formData.append(name, input.value);
                     }
                 } else if (type === 'file') {
                     // Add all selected files
                     for (let file of input.files) {
-                        formData.append(input.name, file);
+                        formData.append(name, file);
                     }
                 } else if (type === 'select-multiple') {
                     // Add all selected options
                     for (let option of input.selectedOptions) {
-                        formData.append(input.name, option.value);
+                        formData.append(name, option.value);
+                    }
+                } else if (Array.isArray(input.value)) {
+                    // Add all array values (e.g. custom elements)
+                    for (let v of input.value) {
+                        formData.append(name, v);
                     }
                 } else {
-                    formData.append(input.name, input.value);
+                    formData.append(name, input.value);
                 }
             }
         }
 
         #getAttributeObject(elt, attrName, callback, scope = {}) {
-            let attrValue = this.#attributeValue(elt, attrName);
-            if (!attrValue) return null;
+            let hxAttr = this.#attributeValue(elt, attrName);
+            if (!hxAttr) return null;
 
-            let javascriptContent = this.#extractJavascriptContent(attrValue);
+            let javascriptContent = this.#extractJavascriptContent(hxAttr);
             if (javascriptContent) {
                 // Wrap in braces if not already wrapped (for htmx 2.x compatibility)
                 if (javascriptContent.indexOf('{') !== 0) {
@@ -1862,7 +1889,7 @@ var htmx = (() => {
                 });
             } else {
                 // Synchronous path - return the parsed object directly
-                callback(HCON.parse(attrValue));
+                callback(HCON.parse(hxAttr));
             }
         }
 
@@ -1873,7 +1900,7 @@ var htmx = (() => {
 
         #findAllExt(eltOrSelector, maybeSelector, thisAttr, global) {
             let selector = maybeSelector ?? eltOrSelector;
-            let elt = maybeSelector ? this.#normalizeElement(eltOrSelector) : document;
+            let elt = maybeSelector ? (this.#normalizeElement(eltOrSelector) || document.body) : document;
             if (selector.startsWith('global ')) {
                 return this.#findAllExt(elt, selector.slice(7), thisAttr, true);
             }
@@ -1978,12 +2005,15 @@ var htmx = (() => {
         }
 
         #initializeAbortListener(elt) {
+            let htmxProp = this.#htmxProp(elt);
+            if (htmxProp.abortInitialized) return;
+            htmxProp.abortInitialized = true;
             let handler = () => {
                 let requestQueue = this.#getRequestQueue(elt);
                 requestQueue.abort();
             };
             elt.addEventListener("htmx:abort", handler);
-            elt._htmx.listeners.push({fromElt: elt, eventName: "htmx:abort", handler});
+            htmxProp.listeners.push({fromElt: elt, eventName: "htmx:abort", handler});
         }
 
         #morph(oldNode, fragment, innerHTML) {
@@ -2059,6 +2089,7 @@ var htmx = (() => {
                     let placeholder = document.createElement(newChild.tagName);
                     oldParent.insertBefore(placeholder, insertionPoint);
                     this.#morphNode(placeholder, newChild, ctx);
+                    this.process(placeholder);
                     insertionPoint = placeholder.nextSibling;
                 } else {
                     oldParent.insertBefore(newChild, insertionPoint);
@@ -2086,7 +2117,7 @@ var htmx = (() => {
         }
 
         #findBestMatch(ctx, node, startPoint, endPoint) {
-            // text nodes match positionally — patch in place via #morphNode, 3 = TEXT_NODE
+            // text nodes match positionally (patch in place via #morphNode), 3 = TEXT_NODE
             if (node.nodeType === 3) return startPoint?.nodeType === 3 ? startPoint : null;
             if (!(node instanceof Element)) return null;
             let softMatch = null, displaceMatchCount = 0, scanLimit = this.config.morphScanLimit;
@@ -2126,10 +2157,6 @@ var htmx = (() => {
             }
             // Script tags must be identical to match - never patch a script with different content
             if (oldNode.tagName === 'SCRIPT' && !oldNode.isEqualNode(newNode)) return false;
-            // If both have Alpine reactive ID bindings, ignore ID mismatch
-            if (oldNode._x_bindings?.id && newNode.matches?.('[\\:id], [x-bind\\:id]')) {
-                return true;
-            }
             return !oldNode.id || oldNode.id === newNode.id;
         }
 
@@ -2165,7 +2192,7 @@ var htmx = (() => {
             if (!this.#triggerExtensions(oldNode, "htmx:before:morph:node", {oldNode, newNode})) return;
                 
             this.#copyAttributes(oldNode, newNode);
-            if (oldNode instanceof HTMLTextAreaElement && oldNode.defaultValue != newNode.defaultValue) {
+            if (oldNode instanceof HTMLTextAreaElement && document.activeElement !== oldNode && oldNode.defaultValue != newNode.defaultValue) {
                 oldNode.value = newNode.value;
             }
             let skipChildren = this.config.morphSkipChildren && oldNode.matches?.(this.config.morphSkipChildren);
@@ -2184,8 +2211,8 @@ var htmx = (() => {
                     if (isHxAttr(attr.name)) needsReinit = true;
                     if (!this.#triggerExtensions(destination, 'htmx:before:morph:attr', { attrName: attr.name, newValue: attr.value })) continue;
                     destination.setAttribute(attr.name, attr.value);
-                    if (attr.name === "value" && destination instanceof HTMLInputElement && destination.type !== "file") {
-                        destination.value = attr.value;
+                    if (attr.name === "value" && destination instanceof HTMLInputElement && destination.type !== "file" && document.activeElement !== destination) {
+                            destination.value = attr.value;
                     }
                 }
             }
@@ -2259,10 +2286,10 @@ var htmx = (() => {
             }
         }
 
-        #submitTransitionTask(task) {
+        #submitTransitionTask(task, ctx) {
             return new Promise((resolve) => {
                 this.#transitionQueue ||= [];
-                this.#transitionQueue.push({ task, resolve });
+                this.#transitionQueue.push({ task, resolve, ctx });
                 if (!this.#processingTransition) {
                     this.#processTransitionQueue();
                 }
@@ -2275,13 +2302,14 @@ var htmx = (() => {
             }
 
             this.#processingTransition = true;
-            let { task, resolve } = this.#transitionQueue.shift();
+            let { task, resolve, ctx } = this.#transitionQueue.shift();
 
             try {
                 if (document.startViewTransition) {
-                    this.#trigger(document, "htmx:before:viewTransition", {task})
-                    await document.startViewTransition(task).finished;
-                    this.#trigger(document, "htmx:after:viewTransition", {task})
+                    let detail = {task, ctx};
+                    this.#trigger(ctx.sourceElement, "htmx:before:viewTransition", detail)
+                    await document.startViewTransition(detail.task).finished;
+                    this.#trigger(ctx.sourceElement, "htmx:after:viewTransition", detail)
                 } else {
                     await task();
                 }
@@ -2295,6 +2323,7 @@ var htmx = (() => {
         }
 
         #startCSSTransitions(fragment, root) {
+            let cssAttrs = ['class', 'style', 'width', 'height'];
             let idElements = root.querySelectorAll("[id]");
             let existingElementsById = Object.fromEntries([...idElements].map(e => [e.id, e]));
             let newElementsWithIds = fragment.querySelectorAll("[id]");
@@ -2303,7 +2332,7 @@ var htmx = (() => {
                 let existing = existingElementsById[elt.id];
                 if (existing?.tagName === elt.tagName) {
                     let clone = elt.cloneNode(false); // shallow clone node
-                    this.#copyAttributes(elt, existing)
+                    for (let a of cssAttrs) existing.hasAttribute(a) ? elt.setAttribute(a, existing.getAttribute(a)) : elt.removeAttribute(a);
                     restoreTasks.push(()=>{
                         this.#copyAttributes(elt, clone)
                     })
@@ -2343,6 +2372,9 @@ var htmx = (() => {
 })()
 
 ;
+
+htmx.version += "-htmax";
+htmx.config.historyCache ??= { disable: true };
 (() => {
     let api;
 
@@ -2350,32 +2382,42 @@ var htmx = (() => {
     // HELPERS
     // ========================================
 
-    function getConfig(ctx) {
-        let isConnect = api.attributeValue(ctx.sourceElement, 'hx-sse:connect') != null;
-        let defaults = {
-            reconnect: isConnect,
+    function getConfig(element) {
+        let hasHxSseConnect = api.attributeValue(element, 'hx-sse:connect') != null;
+        let hxConfig = api.HCON.parse(api.attributeValue(element, 'hx-config')).sse || {};
+
+        return {
+            reconnect: hasHxSseConnect,
             reconnectDelay: 500,
             reconnectMaxDelay: 60000,
             reconnectMaxAttempts: Infinity,
             reconnectJitter: 0.3,
-            pauseOnBackground: isConnect
+            connectTimeout: htmx.config.defaultTimeout,
+            pauseOnBackground: hasHxSseConnect,
+            releaseOn: hasHxSseConnect ? 'immediate' : 'end',
+            ...htmx.config.sse,
+            ...hxConfig
         };
-        let global = htmx.config.sse || {};
-        // hx-config="sse.reconnect:true sse.reconnectDelay:50ms" is parsed by
-        // core's __mergeConfig into ctx.request.sse during createRequestContext
-        let perElement = ctx.request.sse || {};
-        return {...defaults, ...global, ...perElement};
+    }
+
+    function clearLastEventIdHeader(headers) {
+        for (let name of Object.keys(headers)) {
+            if (name.toLowerCase() === 'last-event-id') delete headers[name];
+        }
     }
 
     // ========================================
     // SSE PARSER
     // ========================================
 
-    async function* parseSSE(reader) {
+    async function* parseSSE(connection) {
+        let reader = connection.reader;
+        let lastEventId = connection.lastEventId;
         let decoder = new TextDecoder();
         let buffer = '';
         let hasData = false;
-        let message = {data: '', event: '', id: '', retry: null};
+        let hasId = false;
+        let message = {data: '', event: '', retry: null};
         let firstChunk = true;
 
         try {
@@ -2397,11 +2439,12 @@ var htmx = (() => {
 
                 for (let line of lines) {
                     if (!line) {
-                        if (hasData) {
-                            yield message;
-                            hasData = false;
-                            message = {data: '', event: '', id: '', retry: null};
+                        if (hasData || hasId || message.event) {
+                            yield {...message, id: lastEventId, hasData, hasId};
                         }
+                        hasData = false;
+                        hasId = false;
+                        message = {data: '', event: '', retry: null};
                         continue;
                     }
 
@@ -2425,7 +2468,10 @@ var htmx = (() => {
                     } else if (field === 'event') {
                         message.event = value;
                     } else if (field === 'id') {
-                        if (!value.includes('\0')) message.id = value;
+                        if (!value.includes('\0')) {
+                            lastEventId = value;
+                            hasId = true;
+                        }
                     } else if (field === 'retry') {
                         let retryValue = parseInt(value, 10);
                         if (!isNaN(retryValue)) message.retry = retryValue;
@@ -2434,6 +2480,9 @@ var htmx = (() => {
             }
         } finally {
             reader.releaseLock();
+            // On the same tick as releaseLock(), so cleanup() or visibilityHandler 
+            // calling connection.reader?.cancel() can't hit a released reader.
+            connection.reader = null;
         }
     }
 
@@ -2443,17 +2492,27 @@ var htmx = (() => {
 
     // Starts streaming from a response. Handles reconnection by re-fetching
     // with the saved request context (no full pipeline re-run).
-    async function handleSSEResponse(ctx) {
+    async function handleSSEResponse(ctx, releaseRequest) {
         let element = ctx.sourceElement;
-        let config = getConfig(ctx);
+        let config = getConfig(element);
         let reconnectRequested = false;
+        let closeReason = null;
+
+        function release() {
+            if (releaseRequest) {
+                releaseRequest();
+                releaseRequest = null;
+            }
+        }
+
+        if (config.releaseOn === 'immediate') release();
 
         let connection = {
             url: ctx.request.action,
             config: config,
-            abortController: null,
+            abortController: { abort: ctx.request.abort, signal: ctx.request.signal },
             reader: null,
-            lastEventId: null,
+            lastEventId: '',
             delayCanceller: null,
             visibilityHandler: null,
             attempt: 0,
@@ -2487,19 +2546,19 @@ var htmx = (() => {
         }
 
         connection.cancelled = false;
-        if (!api.triggerHtmxEvent(element, 'htmx:before:sse:connection', {connection}) || connection.cancelled) {
+        if (!api.triggerHtmxEvent(element, 'htmx:sse:before:connection', {connection}) || connection.cancelled) {
             cleanup(element, 'cancelled');
             return;
         }
 
         connection.status = ctx.response.status;
-        api.triggerHtmxEvent(element, 'htmx:after:sse:connection', {connection});
+        api.triggerHtmxEvent(element, 'htmx:sse:after:connection', {connection});
 
         let currentResponse = ctx.response.raw;
 
         try {
             while (element.isConnected) {
-                // Reconnection (not on first iteration — we already have the response)
+                // Reconnection (not on first iteration, we already have the response)
                 if (connection.attempt > 0) {
                     // Wait while paused (tab backgrounded with pauseOnBackground)
                     if (paused) {
@@ -2526,7 +2585,7 @@ var htmx = (() => {
                     }
 
                     connection.cancelled = false;
-                    if (!api.triggerHtmxEvent(element, 'htmx:before:sse:connection', {connection}) || connection.cancelled) break;
+                    if (!api.triggerHtmxEvent(element, 'htmx:sse:before:connection', {connection}) || connection.cancelled) break;
 
                     await new Promise(r => {
                         connection.delayCanceller = r;
@@ -2538,15 +2597,21 @@ var htmx = (() => {
                     // Re-fetch using saved request context (no full pipeline re-run)
                     let ac = new AbortController();
                     connection.abortController = ac;
+                    let timedOut = false;
+                    let connectTimeout = htmx.parseInterval(config.connectTimeout) ?? config.connectTimeout;
+                    let timeoutId = connectTimeout > 0 ? setTimeout(() => { timedOut = true; ac.abort(); }, connectTimeout) : null;
                     try {
+                        clearLastEventIdHeader(ctx.request.headers);
                         if (connection.lastEventId) ctx.request.headers['Last-Event-ID'] = connection.lastEventId;
                         currentResponse = await fetch(ctx.request.action, {
                             ...ctx.request,
                             signal: ac.signal
                         });
+                        clearTimeout(timeoutId);
                     } catch (e) {
-                        if (ac.signal.aborted) break;
-                        api.triggerHtmxEvent(element, 'htmx:sse:error', {error: e, url: ctx.request.action});
+                        clearTimeout(timeoutId);
+                        if (ac.signal.aborted && !timedOut) break;
+                        api.triggerHtmxEvent(element, 'htmx:sse:error', {connection, error: e});
                         reconnectRequested = false;
                         connection.attempt++;
                         continue;
@@ -2554,9 +2619,9 @@ var htmx = (() => {
 
                     if (!currentResponse.ok) {
                         api.triggerHtmxEvent(element, 'htmx:sse:error', {
+                            connection,
                             error: new Error(`SSE reconnect failed with status ${currentResponse.status}`),
-                            status: currentResponse.status,
-                            url: ctx.request.action
+                            status: currentResponse.status
                         });
                         reconnectRequested = false;
                         connection.attempt++;
@@ -2564,7 +2629,7 @@ var htmx = (() => {
                     }
 
                     connection.status = currentResponse.status;
-                    api.triggerHtmxEvent(element, 'htmx:after:sse:connection', {connection});
+                    api.triggerHtmxEvent(element, 'htmx:sse:after:connection', {connection});
                     connection.attempt = 0;
                 }
 
@@ -2574,53 +2639,70 @@ var htmx = (() => {
                 try {
                     connection.reader = currentResponse.body.getReader();
 
-                    for await (let msg of parseSSE(connection.reader)) {
+                    for await (let msg of parseSSE(connection)) {
                         if (!element.isConnected || reconnectRequested) break;
 
-                        let detail = {
-                            message: {data: msg.data, event: msg.event, id: msg.id, cancelled: false}
-                        };
-                        if (!api.triggerHtmxEvent(element, 'htmx:before:sse:message', detail) || detail.message.cancelled) continue;
-
-                        if (msg.id) {
+                        if (msg.hasId) {
                             connection.lastEventId = msg.id;
+                            if (!msg.id) clearLastEventIdHeader(ctx.request.headers);
                         }
+
+                        if (!msg.hasData && !msg.event) continue;
+
+                        let pendingWork = [];
+                        let detail = {
+                            connection,
+                            message: {data: msg.data, event: msg.event, id: msg.id},
+                            cancelled: false,
+                            waitUntil: promise => pendingWork.push(Promise.resolve(promise))
+                        };
+                        let shouldProcess = api.triggerHtmxEvent(element, 'htmx:sse:before:message', detail);
+
+                        await Promise.all(pendingWork);
+                        if (!shouldProcess || detail.cancelled) continue;
+
                         if (msg.retry != null) config.reconnectDelay = msg.retry;
 
                         if (detail.message.event) {
-                            htmx.trigger(element, detail.message.event, {data: detail.message.data, id: detail.message.id});
-                            delete detail.message.cancelled;
-                            api.triggerHtmxEvent(element, 'htmx:after:sse:message', detail);
+                            // hx:release triggers early release
+                            if (detail.message.event === 'hx:release') release();
 
-                            // hx-sse:close="eventname" — close connection on matching event
+                            htmx.trigger(element, detail.message.event, {data: detail.message.data, id: detail.message.id});
+                            api.triggerHtmxEvent(element, 'htmx:sse:after:message', {connection, message: detail.message});
+
+                            // hx-sse:close="eventname": close connection on matching event
                             let closeEvent = api.attributeValue(element, 'hx-sse:close');
                             if (closeEvent && detail.message.event === closeEvent) {
-                                cleanup(element, 'message');
-                                return;
+                                closeReason = 'message';
+                                connection.reader?.cancel();
+                                return; // finally block calls cleanup
                             }
                             continue;
                         }
 
                         // Swap content using the ctx from core (target/swap already resolved)
                         ctx.text = detail.message.data;
+                        // Always prevent empty swap for SSE - protects against empty data and
+                        // ensures OOB-only messages don't clear target (regardless of allowEmptySwapAfterOOB)
                         if (!ctx.swap.includes('swapEmpty')) ctx.swap += ' swapEmpty:false';
                         await htmx.swap(ctx);
-                        delete detail.message.cancelled;
-                        api.triggerHtmxEvent(element, 'htmx:after:sse:message', detail);
+                        if (config.releaseOn === 'first') release();
+                        api.triggerHtmxEvent(element, 'htmx:sse:after:message', {connection, message: detail.message});
                     }
                 } catch (e) {
-                    if (!connection.abortController?.signal?.aborted) {
-                        api.triggerHtmxEvent(element, 'htmx:sse:error', {error: e, url: ctx.request.action});
+                    // core aborts its own controller, so check the error too
+                    if (!connection.abortController?.signal?.aborted && e.name !== 'AbortError') {
+                        api.triggerHtmxEvent(element, 'htmx:sse:error', {connection, error: e});
                     }
                 }
 
-                connection.reader = null;
                 if (!element.isConnected) break;
 
                 connection.attempt++;
             }
         } finally {
-            cleanup(element, element.isConnected ? 'ended' : 'removed');
+            release();  // Always release when stream ends
+            cleanup(element, closeReason ?? (element.isConnected ? 'ended' : 'removed'));
         }
     }
 
@@ -2633,10 +2715,10 @@ var htmx = (() => {
         if (!connectUrl) return;
         if (element._htmx?.sse) return; // already set up
 
-        let specString = api.attributeValue(element, 'hx-trigger') || 'load';
-        api.onTrigger(element, specString, () => {
+        let hxTrigger = api.attributeValue(element, 'hx-trigger') || 'load';
+        api.onTrigger(element, hxTrigger, () => {
             if (element._htmx?.sse) return; // prevent duplicate connections
-            htmx.ajax('GET', connectUrl, {source: element});
+            htmx.ajax('GET', connectUrl, {source: element, timeout: getConfig(element).connectTimeout});
         });
     }
 
@@ -2648,33 +2730,14 @@ var htmx = (() => {
         let connection = element?._htmx?.sse;
         if (!connection) return;
 
-        connection.abortController?.abort();
         connection.reader?.cancel?.();
+        connection.abortController?.abort();
         if (connection.delayCanceller) connection.delayCanceller();
         if (connection.visibilityHandler) {
             document.removeEventListener('visibilitychange', connection.visibilityHandler);
         }
         api.triggerHtmxEvent(element, 'htmx:sse:close', {connection, reason: reason || 'cleanup'});
         delete element._htmx.sse;
-    }
-
-    // ========================================
-    // BACKWARD COMPATIBILITY
-    // ========================================
-
-    function checkLegacyAttributes(element) {
-        if (element.hasAttribute('sse-connect')) {
-            console.warn('htmx: [hx-sse] legacy attribute sse-connect is deprecated; use hx-sse:connect instead');
-
-            let url = element.getAttribute('sse-connect');
-            let attr = (htmx.config.prefix || 'hx-') + 'sse' + (htmx.config.metaCharacter || ':') + 'connect';
-            if (!element.hasAttribute(attr)) {
-                element.setAttribute(attr, url);
-            }
-        }
-        if (element.hasAttribute('sse-swap')) {
-            console.warn('htmx: [hx-sse] sse-swap is removed in htmx 4. Unnamed SSE messages are swapped automatically. Named events are dispatched as DOM events.');
-        }
     }
 
     // ========================================
@@ -2686,8 +2749,10 @@ var htmx = (() => {
             api = internalAPI;
         },
 
-        htmx_config_request: (element, detail) => {
-            detail.ctx.request.headers['Accept'] = 'text/html, text/event-stream';
+        htmx_config_request: (element, {ctx}) => {
+            ctx.request.headers.Accept =
+                `${ctx.request.headers.Accept ?? ctx.request.headers.accept ?? 'text/html'}, text/event-stream`;
+            if (ctx.timeout != null) ctx.request.timeout = ctx.timeout;
         },
 
         // Intercept SSE responses before core consumes the body
@@ -2696,25 +2761,26 @@ var htmx = (() => {
             let contentType = ctx.response.raw.headers.get('Content-Type');
             if (!contentType?.includes('text/event-stream')) return;
 
-            // Take over — core will return without calling response.text()
-            handleSSEResponse(ctx).catch(e => {
-                api.triggerHtmxEvent(element, 'htmx:sse:error', {error: e, url: ctx.request.action});
-                cleanup(element);
+            // Take over streaming; use extensionPromise to hold the request open
+            clearTimeout(ctx.requestTimeout);
+            let releaseRequest;
+            ctx.extensionPromise = new Promise(resolve => releaseRequest = resolve);
+            handleSSEResponse(ctx, releaseRequest).catch(e => {
+                // an aborted stream is a normal end, not an error
+                if (e.name !== 'AbortError') {
+                    api.triggerHtmxEvent(element, 'htmx:sse:error', {error: e, url: ctx.request.action});
+                }
             });
             return false;
         },
 
         htmx_after_process: (element) => {
-            checkLegacyAttributes(element);
-            processElement(element);
             let mc = htmx.config.metaCharacter || ':';
+            processElement(element);
             let sseAttr = CSS.escape('hx-sse' + mc + 'connect');
             let sseSelector = `[${sseAttr}]`;
             if (htmx.config.prefix) sseSelector += `,[${CSS.escape(htmx.config.prefix + 'sse' + mc + 'connect')}]`;
-            element.querySelectorAll(`${sseSelector},[sse-connect]`).forEach((el) => {
-                checkLegacyAttributes(el);
-                processElement(el);
-            });
+            element.querySelectorAll(sseSelector).forEach(processElement);
         },
 
         htmx_before_cleanup: (element) => {
@@ -2739,29 +2805,28 @@ var htmx = (() => {
     // ========================================
     
     function getConfig(element) {
-        const defaults = {
+        let hxConfig = api.HCON.parse(api.attributeValue(element, 'hx-config')).ws || {};
+
+        return {
             reconnect: true,
+            reconnectCodes: [
+                1001, // Going Away
+                1005, // No Status Received
+                1006, // Abnormal Closure
+                1011, // Internal Error
+                1012, // Service Restart
+                1013, // Try Again Later
+                1014  // Bad Gateway
+            ],
             reconnectDelay: 500,
             reconnectMaxDelay: 60000,
             reconnectMaxAttempts: Infinity,
             reconnectJitter: 0.3,
             pauseOnBackground: true,
-            pendingRequestTTL: 30000
+            maxOutgoingMessagesQueueSize: 100,
+            ...htmx.config.ws, // global defaults
+            ...hxConfig // hx-config overrides
         };
-        let global = htmx.config.ws || {};
-        let perElement = {};
-        if (element) {
-            let ctx = api.createRequestContext(element, new CustomEvent('_'));
-            perElement = ctx.request.ws || {};
-        }
-        let merged = { ...defaults, ...global, ...perElement };
-
-        // Backwards compat: boolean reconnectJitter (old API used true/false)
-        if (typeof merged.reconnectJitter === 'boolean') {
-            merged.reconnectJitter = merged.reconnectJitter ? 0.3 : 0;
-        }
-
-        return merged;
     }
     
     // ========================================
@@ -2805,14 +2870,11 @@ var htmx = (() => {
     // CONNECTIONS
     // ========================================
     
-    const connections = new Map();
+    const connections = new Set();
     
     function getOrCreateConnection(url, element) {
+        if (element._htmx.ws.connection) return element._htmx.ws.connection;
         let normalizedUrl = normalizeWebSocketUrl(url);
-
-        if (connections.has(normalizedUrl)) {
-            return connections.get(normalizedUrl);
-        }
 
         let connection = {
             url: normalizedUrl,
@@ -2820,21 +2882,24 @@ var htmx = (() => {
             socket: null,
             attempt: 0,
             timer: null,
-            pendingRequests: new Map(),       //            abortController: null,
+            queue: [],
+            receiving: Promise.resolve(),
+            sending: Promise.resolve(),
+            abortController: null,
             visibilityHandler: null,
             cancelled: false
         };
 
-        if (!api.triggerHtmxEvent(element, 'htmx:before:ws:connection', {connection}) || connection.cancelled) {
+        if (!api.triggerHtmxEvent(element, 'htmx:ws:before:connection', {connection}) || connection.cancelled) {
             api.triggerHtmxEvent(element, 'htmx:ws:close', {
                 connection, reason: 'cancelled', code: null
             });
             return null;
         }
 
-        // Event passed - now store in registry and create socket
-        connections.set(normalizedUrl, connection);
-        createWebSocket(normalizedUrl, connection);
+        element._htmx.ws.connection = connection;
+        connections.add(connection);
+        createWebSocket(element, connection);
 
         let config = connection.config;
         if (config.pauseOnBackground) {
@@ -2845,7 +2910,7 @@ var htmx = (() => {
                     }
                 } else if (!connection.socket || connection.socket.readyState === WebSocket.CLOSED) {
                     connection.attempt = 0;
-                    createWebSocket(normalizedUrl, connection);
+                    createWebSocket(element, connection);
                 }
             };
             document.addEventListener('visibilitychange', connection.visibilityHandler);
@@ -2854,16 +2919,7 @@ var htmx = (() => {
         return connection;
     }
     
-    function findConnectedElement(url) {
-        let sel = wsSelector('connect') + ',' + wsSelector('send');
-        for (let el of document.querySelectorAll(sel)) {
-            if (el._htmx?.ws?.url === url) return el;
-        }
-        return null;
-    }
-
-    // Close and fully clean up an orphaned connection (no owning element in DOM)
-    function cleanupOrphanedConnection(url, connection) {
+    function cleanupConnection(element, connection) {
         if (connection.timer) clearTimeout(connection.timer);
         if (connection.visibilityHandler) {
             document.removeEventListener('visibilitychange', connection.visibilityHandler);
@@ -2871,7 +2927,7 @@ var htmx = (() => {
         if (connection.abortController) {
             connection.abortController.abort();
         }
-        connection.pendingRequests.clear();
+        connection.queue.length = 0;
         if (connection.socket) {
             try {
                 if (connection.socket.readyState === WebSocket.OPEN || connection.socket.readyState === WebSocket.CONNECTING) {
@@ -2881,10 +2937,12 @@ var htmx = (() => {
                 // Socket may already be in an invalid state
             }
         }
-        connections.delete(url);
+        if (element._htmx?.ws?.connection === connection) delete element._htmx.ws.connection;
+        connections.delete(connection);
     }
 
-    function createWebSocket(url, connection) {
+    function createWebSocket(element, connection) {
+        let url = connection.url;
         // Abort old socket's listeners and close it
         if (connection.abortController) {
             connection.abortController.abort();
@@ -2902,67 +2960,66 @@ var htmx = (() => {
         }
 
         try {
-            connection.socket = new WebSocket(url);
+            connection.socket = new WebSocket(url, connection.config?.protocols);
             let ac = new AbortController();
             connection.abortController = ac;
             let opts = { signal: ac.signal };
 
             connection.socket.addEventListener('open', () => {
-                let elt = findConnectedElement(url);
-                if (elt) {
-                    api.triggerHtmxEvent(elt, 'htmx:after:ws:connection', {connection});
+                if (element.isConnected) {
+                    api.triggerHtmxEvent(element, 'htmx:ws:after:connection', {connection});
                 } else {
-                    // Element was removed while connecting — orphaned socket
-                    cleanupOrphanedConnection(url, connection);
+                    cleanupConnection(element, connection);
                     return;
                 }
                 connection.attempt = 0;
+                flushQueue(connection);
             }, opts);
 
             connection.socket.addEventListener('message', (event) => {
-                handleMessage(connection, event);
+                connection.receiving = connection.receiving
+                    .then(() => handleMessage(element, connection, event))
+                    .catch(error => {
+                        if (element.isConnected) api.triggerHtmxEvent(element, 'htmx:ws:error', {connection, error});
+                    });
             }, opts);
 
             connection.socket.addEventListener('close', (event) => {
                 if (event.target !== connection.socket) return;
 
-                let elt = findConnectedElement(url);
-                if (elt) api.triggerHtmxEvent(elt, 'htmx:ws:close', {
+                if (element.isConnected) api.triggerHtmxEvent(element, 'htmx:ws:close', {
                     connection, reason: 'closed', code: event.code
                 });
 
-                if (!connections.has(url)) return;
+                if (!connections.has(connection)) return;
 
                 let config = connection.config;
                 if (config.pauseOnBackground && document.hidden) return;
 
-                if (config.reconnect && findConnectedElement(url)) {
-                    scheduleReconnect(url, connection);
+                if (config.reconnect && config.reconnectCodes.includes(event.code) && element.isConnected) {
+                    scheduleReconnect(element, connection);
                 } else {
-                    // No element or reconnect disabled — full cleanup
-                    cleanupOrphanedConnection(url, connection);
+                    cleanupConnection(element, connection);
                 }
             }, opts);
 
             connection.socket.addEventListener('error', (error) => {
-                let elt = findConnectedElement(url);
-                if (elt) api.triggerHtmxEvent(elt, 'htmx:ws:error', { url, error });
+                if (element.isConnected) api.triggerHtmxEvent(element, 'htmx:ws:error', {connection, error});
             }, opts);
 
         } catch (error) {
-            let elt = findConnectedElement(url);
-            if (elt) api.triggerHtmxEvent(elt, 'htmx:ws:error', { url, error });
+            if (element.isConnected) api.triggerHtmxEvent(element, 'htmx:ws:error', {connection, error});
         }
     }
     
-    function scheduleReconnect(url, connection) {
+    function scheduleReconnect(element, connection) {
         let config = connection.config;
 
         connection.attempt++;
         let attempt = connection.attempt;
 
         if (!config.reconnect || attempt > config.reconnectMaxAttempts) {
-            cleanupOrphanedConnection(url, connection);
+            cleanupConnection(element, connection);
             return;
         }
 
@@ -2979,81 +3036,52 @@ var htmx = (() => {
             delay = Math.max(0, delay + (Math.random() * 2 - 1) * jitterRange);
         }
 
-        let elt = findConnectedElement(url);
-        if (elt) {
+        if (element.isConnected) {
             connection.cancelled = false;
-            if (!api.triggerHtmxEvent(elt, 'htmx:before:ws:connection', {connection}) || connection.cancelled) {
-                api.triggerHtmxEvent(elt, 'htmx:ws:close', {
+            if (!api.triggerHtmxEvent(element, 'htmx:ws:before:connection', {connection}) || connection.cancelled) {
+                api.triggerHtmxEvent(element, 'htmx:ws:close', {
                     connection, reason: 'cancelled', code: null
                 });
-                cleanupOrphanedConnection(url, connection);
+                cleanupConnection(element, connection);
                 return;
             }
         } else {
-            // Element gone — no point scheduling reconnect
-            cleanupOrphanedConnection(url, connection);
+            cleanupConnection(element, connection);
             return;
         }
 
         connection.timer = setTimeout(() => {
-            if (findConnectedElement(url)) {
-                createWebSocket(url, connection);
+            if (element.isConnected) {
+                createWebSocket(element, connection);
             } else {
-                cleanupOrphanedConnection(url, connection);
+                cleanupConnection(element, connection);
             }
         }, delay);
     }
     
-    function closeConnection(url, element) {
-        let connection = connections.get(url);
-        if (!connection) return;
-
-        if (connection.timer) clearTimeout(connection.timer);
-        if (connection.visibilityHandler) {
-            document.removeEventListener('visibilitychange', connection.visibilityHandler);
-        }
-        if (connection.abortController) {
-            connection.abortController.abort();
-        }
-        connection.pendingRequests.clear();
-        api.triggerHtmxEvent(element, 'htmx:ws:close', {
-            connection, reason: 'removed', code: null
-        });
-        if (connection.socket && connection.socket.readyState === WebSocket.OPEN) {
-            connection.socket.close();
-        }
-        connections.delete(url);
-    }
-    
     // ========================================
-    // PENDING REQUEST MANAGEMENT    // ========================================
-    
-    function cleanupExpiredRequests(connection) {
-        let config = connection.config;
-        let now = Date.now();
-        let timeout = config.pendingRequestTTL || 30000;
+    // MESSAGES
+    // ========================================
 
-        for (let [requestId, pending] of connection.pendingRequests) {
-            if (now - pending.timestamp > timeout) {
-                connection.pendingRequests.delete(requestId);
-            }
+    function transmitMessage(connection, element, message) {
+        try {
+            connection.socket.send(message.data);
+            api.triggerHtmxEvent(element, 'htmx:ws:after:message:outgoing', {connection, message});
+        } catch (error) {
+            api.triggerHtmxEvent(element, 'htmx:ws:error', {connection, error});
         }
     }
-    
-    // ========================================
-    // REQUESTS
-    // ========================================
 
-    async function sendRequest(element, event) {
-        // hx-ws:send="/url" creates its own connection; hx-ws:send (no value) uses ancestor's
-        let sendAttr = api.attributeValue(element, 'hx-ws:send');
-        let url = (sendAttr && sendAttr !== 'true') ? sendAttr : null;
-        if (!url) {
-            let ancestor = element.closest(wsSelector('connect'));
-            if (ancestor) {
-                url = api.attributeValue(ancestor, 'hx-ws:connect');
-            }
+    function flushQueue(connection) {
+        while (connection.queue.length && connection.socket?.readyState === WebSocket.OPEN) {
+            let queuedMessage = connection.queue.shift();
+            transmitMessage(connection, queuedMessage.element, queuedMessage.message);
         }
+    }
+
+    async function sendMessage(element, event) {
+        let owner = element.closest(wsSelector('connect'));
+        let url = owner && api.attributeValue(owner, 'hx-ws:connect');
 
         if (!url) {
             api.triggerHtmxEvent(element, 'htmx:ws:error', {
@@ -3063,145 +3091,164 @@ var htmx = (() => {
         }
 
         let normalizedUrl = normalizeWebSocketUrl(url);
-        let connection = connections.get(normalizedUrl);
+        let connection = owner._htmx?.ws?.connection;
 
-        // Wait for socket to open if still connecting
-        if (connection && connection.socket && connection.socket.readyState === WebSocket.CONNECTING) {
-            await new Promise(resolve => {
-                connection.socket.addEventListener('open', resolve, { once: true });
-                connection.socket.addEventListener('close', resolve, { once: true });
-                connection.socket.addEventListener('error', resolve, { once: true });
-            });
-        }
-
-        if (!connection || !connection.socket || connection.socket.readyState !== WebSocket.OPEN) {
+        if (!connection) {
             api.triggerHtmxEvent(element, 'htmx:ws:error', { url: normalizedUrl, error: 'Connection not open' });
             return;
         }
-
-        // [Correlation] Cleanup expired pending requests periodically
-        cleanupExpiredRequests(connection);
 
         // Build headers using core's request context (same as HTTP requests)
         let ctx = api.createRequestContext(element, event);
         let headers = {...ctx.request.headers};
         delete headers['Accept'];
 
-        // [Correlation] Add request ID as a header
-        let requestId = crypto.randomUUID();
-        headers['HX-Request-ID'] = requestId;
-
-        // Build body from form data
+        // Build outgoing values from form data.
         let form = element.form || element.closest('form');
         let formData = api.collectFormData(element, form, event.submitter);
 
         // Preserve multi-value form fields (checkboxes, multi-selects)
-        let body = {};
+        let values = {};
         for (let [key, value] of formData) {
-            if (key in body) {
-                body[key] = [].concat(body[key], value);
+            if (key in values) {
+                values[key] = [].concat(values[key], value);
             } else {
-                body[key] = value;
+                values[key] = value;
             }
         }
 
         // Merge hx-vals after serialization to preserve JS types (numbers, booleans)
-        let valsResult = api.getAttributeObject(element, 'hx-vals', obj => Object.assign(body, obj));
-        if (valsResult) await valsResult;
+        let hxValsResult = api.getAttributeObject(element, 'hx-vals', obj => Object.assign(values, obj));
 
-        let detail = { headers, body };
-        if (!api.triggerHtmxEvent(element, 'htmx:before:ws:request', detail)) {
-            return;
-        }
+        let outgoingMessage = connection.sending.then(async () => {
+            if (hxValsResult) await hxValsResult;
+            delete values.headers;
 
-        try {
-            connection.socket.send(JSON.stringify(detail));
+            let pendingWork = [];
+            let message = {
+                headers,
+                values,
+                data: undefined
+            };
+            let detail = {
+                connection,
+                message,
+                cancelled: false,
+                waitUntil(promise) {
+                    pendingWork.push(Promise.resolve(promise));
+                }
+            };
+            let shouldSend = api.triggerHtmxEvent(element, 'htmx:ws:before:message:outgoing', detail);
 
-            // [Correlation] Store pending request for response matching
-            connection.pendingRequests.set(requestId, { element, timestamp: Date.now() });
+            try {
+                await Promise.all(pendingWork);
+                if (!shouldSend || detail.cancelled) return;
 
-            api.triggerHtmxEvent(element, 'htmx:after:ws:request', detail);
-        } catch (error) {
-            api.triggerHtmxEvent(element, 'htmx:ws:error', { url: normalizedUrl, error });
-        }
+                message.data ??= JSON.stringify({ ...message.values, headers: message.headers });
+                if (!connections.has(connection)) {
+                    api.triggerHtmxEvent(element, 'htmx:ws:error', {connection, error: 'Connection closed'});
+                    return;
+                }
+
+                if (connection.socket?.readyState === WebSocket.OPEN) {
+                    transmitMessage(connection, element, message);
+                } else if (connection.queue.length >= connection.config.maxOutgoingMessagesQueueSize) {
+                    api.triggerHtmxEvent(element, 'htmx:ws:error', {
+                        connection,
+                        error: 'Outgoing messages queue is full'
+                    });
+                } else {
+                    connection.queue.push({element, message});
+                }
+            } catch (error) {
+                api.triggerHtmxEvent(element, 'htmx:ws:error', {connection, error});
+            }
+        });
+        connection.sending = outgoingMessage.catch(() => {});
+        await outgoingMessage;
     }
     
     // ========================================
     // MESSAGE RECEIVING & ROUTING
     // ========================================
     
-    function handleMessage(connection, event) {
-        let json = null;
-        try {
-            json = JSON.parse(event.data);
-        } catch (e) {
-            // Not JSON - will be treated as raw HTML below
-        }
-
-        // [Correlation] Cleanup expired pending requests on every message
-        cleanupExpiredRequests(connection);
-
-        // [Correlation] Match response to originating element, or fall back to first subscriber
-        let connectionElement = null;
-        let requestId = json?.['HX-Request-ID'] || json?.request_id;
-        if (requestId && connection.pendingRequests.has(requestId)) {
-            connectionElement = connection.pendingRequests.get(requestId).element;
-            connection.pendingRequests.delete(requestId);
-            // If the correlated element has been removed from the DOM, fall back
-            if (!connectionElement.isConnected) {
-                connectionElement = findConnectedElement(connection.url);
+    async function handleMessage(element, connection, event) {
+        let pendingWork = [];
+        let message = {
+            data: event.data,
+            text() {
+                let data = message.data;
+                return typeof data === 'string'
+                    ? Promise.resolve(data)
+                    : data instanceof Blob
+                        ? data.text()
+                        : Promise.resolve(new TextDecoder().decode(data));
+            },
+            json() {
+                return message.text().then(JSON.parse);
             }
-        } else {
-            connectionElement = findConnectedElement(connection.url);
-        }
+        };
 
-        if (!connectionElement) {
-            // No element in DOM for this connection — orphan cleanup
-            cleanupOrphanedConnection(connection.url, connection);
+        if (!element.isConnected) {
+            cleanupConnection(element, connection);
             return;
         }
 
         let detail = {
-            message: { text: event.data, json, cancelled: false }
+            connection,
+            message,
+            cancelled: false,
+            waitUntil(promise) {
+                pendingWork.push(Promise.resolve(promise));
+            }
         };
+        let shouldProcess = api.triggerHtmxEvent(element, 'htmx:ws:before:message:incoming', detail);
 
-        if (!api.triggerHtmxEvent(connectionElement, 'htmx:before:ws:message', detail) || detail.message.cancelled) {
-            return;
+        await Promise.all(pendingWork);
+        if (!shouldProcess || detail.cancelled) return;
+
+        let json = null;
+        let html;
+        if (typeof message.data === 'string') {
+            try {
+                json = await message.json();
+            } catch (e) {
+                html = await message.text();
+            }
         }
 
         // JSON with 'content' or 'payload' field: swap the HTML
         // Raw (non-JSON) string: swap the entire string as HTML
         // JSON without 'content'/'payload': data-only message, no swap (handle via events)
-        let html;
-        if (detail.message.json) {
-            if (detail.message.json.content !== undefined) {
-                html = detail.message.json.content;
-            } else if (detail.message.json.payload !== undefined) {
-                html = detail.message.json.payload; // backwards compat
+        if (json) {
+            if (json.content !== undefined) {
+                html = json.content;
+            } else if (json.payload !== undefined) {
+                html = json.payload; // backwards compat
                 // Warn once per connection (not on every message)
                 if (!connection._payloadWarnFired) {
                     console.warn('htmx: [hx-ws] json.payload is deprecated; use json.content instead');
                     connection._payloadWarnFired = true;
                 }
             }
-        } else {
-            html = detail.message.text;
         }
         if (html != null) {
-            let target = detail.message.json?.target || api.attributeValue(connectionElement, 'hx-target');
-            let swap = detail.message.json?.swap || api.attributeValue(connectionElement, 'hx-swap');
+            let target = json?.target || api.attributeValue(element, 'hx-target');
+            let swap = json?.swap || api.attributeValue(element, 'hx-swap') || htmx.config.defaultSwap;
+            if (!/(?:^|\s)swapEmpty(?::(?:true|false))?(?=\s|$)/.test(swap)) swap += ' swapEmpty:false';
 
-            htmx.swap({
-                sourceElement: connectionElement,
-                target: target || connectionElement,
-                swap: swap || (target ? htmx.config.defaultSwap : 'none'),
+            await htmx.swap({
+                sourceElement: element,
+                target: target || element,
+                swap,
+                select: json?.select ?? api.attributeValue(element, 'hx-select'),
+                selectOOB: api.attributeValue(element, 'hx-select-oob'),
                 text: html,
                 transition: false
             });
         }
 
-        delete detail.message.cancelled;
-        api.triggerHtmxEvent(connectionElement, 'htmx:after:ws:message', detail);
+        api.triggerHtmxEvent(element, 'htmx:ws:after:message:incoming', {connection, message});
     }
     
     // ========================================
@@ -3217,11 +3264,7 @@ var htmx = (() => {
 
         let specString = api.attributeValue(element, 'hx-trigger') || 'load';
         api.onTrigger(element, specString, () => {
-            if (element._htmx?.ws?.url) return;
-            let connection = getOrCreateConnection(connectUrl, element);
-            if (connection) {
-                element._htmx.ws.url = connection.url;
-            }
+            getOrCreateConnection(connectUrl, element);
         });
         element._htmx.ws.initialized = true;
     }
@@ -3230,12 +3273,10 @@ var htmx = (() => {
         api.htmxProp(element).ws ??= {};
         if (element._htmx.ws.sendInitialized) return;
 
-        let sendAttr = api.attributeValue(element, 'hx-ws:send');
-        let sendUrl = (sendAttr && sendAttr !== 'true') ? sendAttr : null;
         let specString = api.attributeValue(element, 'hx-trigger');
         if (!specString) {
             specString = element.matches('form') ? 'submit' :
-                         element.matches('input:not([type=button]),select,textarea') ? 'change' :
+                         element.matches('input:not([type=button]):not([type=submit]),select,textarea') ? 'change' :
                          'click';
         }
 
@@ -3243,51 +3284,18 @@ var htmx = (() => {
             if (element.matches('form') && evt.type === 'submit') {
                 evt.preventDefault();
             }
-            if (sendUrl && !element._htmx?.ws?.url) {
-                let connection = getOrCreateConnection(sendUrl, element);
-                if (connection) {
-                    element._htmx.ws.url = connection.url;
-                }
-            }
-            await sendRequest(element, evt);
+            await sendMessage(element, evt);
         });
         element._htmx.ws.sendInitialized = true;
     }
     
     function cleanupElement(element) {
-        let url = element._htmx?.ws?.url;
-        if (!url || !connections.has(url)) return;
-        element._htmx.ws.url = null;
-        if (!findConnectedElement(url)) {
-            closeConnection(url, element);
-        }
-    }
-    
-    // ========================================
-    // BACKWARD COMPATIBILITY
-    // ========================================
-    
-    function checkLegacyAttributes(element) {
-        if (element.hasAttribute('ws-connect') || element.hasAttribute('ws-send')) {
-            console.warn('htmx: [hx-ws] legacy attributes ws-connect and ws-send are deprecated; use hx-ws:connect and hx-ws:send instead');
-
-            if (element.hasAttribute('ws-connect')) {
-                let url = element.getAttribute('ws-connect');
-                let mc = htmx.config.metaCharacter || ':';
-                let attr = (htmx.config.prefix || 'hx-') + 'ws' + mc + 'connect';
-                if (!element.hasAttribute(attr)) {
-                    element.setAttribute(attr, url);
-                }
-            }
-
-            if (element.hasAttribute('ws-send')) {
-                let mc = htmx.config.metaCharacter || ':';
-                let attr = (htmx.config.prefix || 'hx-') + 'ws' + mc + 'send';
-                if (!element.hasAttribute(attr)) {
-                    element.setAttribute(attr, '');
-                }
-            }
-        }
+        let connection = element._htmx?.ws?.connection;
+        if (!connection) return;
+        api.triggerHtmxEvent(element, 'htmx:ws:close', {
+            connection, reason: 'removed', code: null
+        });
+        cleanupConnection(element, connection);
     }
     
     // ========================================
@@ -3306,20 +3314,19 @@ var htmx = (() => {
         
         htmx_after_process: (element) => {
             const processNode = (node) => {
-                checkLegacyAttributes(node);
-
+                let send = api.attributeValue(node, 'hx-ws:send');
                 if (api.attributeValue(node, 'hx-ws:connect') != null) {
                     initializeElement(node);
                 }
 
-                if (api.attributeValue(node, 'hx-ws:send') != null) {
+                if (send != null) {
                     initializeSendElement(node);
                 }
             };
 
             processNode(element);
 
-            let sel = wsSelector('connect') + ',' + wsSelector('send') + ',[ws-connect],[ws-send]';
+            let sel = wsSelector('connect') + ',' + wsSelector('send');
             element.querySelectorAll(sel).forEach(processNode);
         },
         
@@ -3328,45 +3335,16 @@ var htmx = (() => {
         }
     });
     
-    // Expose connections for testing
     if (typeof window !== 'undefined' && window.htmx) {
         // Clean up all WS connections on page navigation to prevent browser errors
         window.addEventListener('pagehide', () => {
             connections.forEach((connection) => {
                 if (connection.socket) {
-                    connection.socket.close(1001, 'page navigating away');
+                    connection.socket.close(1000, 'page navigating away');
                 }
             });
         });
 
-        window.htmx.ext = window.htmx.ext || {};
-        window.htmx.ext.ws = {
-            getRegistry: () => ({
-                clear: () => {
-                    let activeConnections = Array.from(connections.values());
-                    connections.clear(); // Clear first to prevent reconnects
-
-                    activeConnections.forEach(connection => {
-                        if (connection.timer) {
-                            clearTimeout(connection.timer);
-                        }
-                        if (connection.visibilityHandler) {
-                            document.removeEventListener('visibilitychange', connection.visibilityHandler);
-                        }
-                        if (connection.abortController) {
-                            connection.abortController.abort();
-                        }
-                        if (connection.socket) {
-                            connection.socket.close();
-                        }
-                        connection.pendingRequests.clear();
-                    });
-                },
-                get: (key) => connections.get(normalizeWebSocketUrl(key)),
-                has: (key) => connections.has(normalizeWebSocketUrl(key)),
-                get size() { return connections.size; }
-            })
-        };
     }
 })();
 (()=>{
@@ -3413,14 +3391,17 @@ var htmx = (() => {
             });
             if (valsResult) await valsResult;
 
+            ctx.request.headers["HX-Request-Type"] = (ctx.target === document.body || ctx.select) ? "full" : "partial";
+
             let action = ctx.request.action.replace?.(/#.*$/, '');
 
             let params = new URLSearchParams(body);
             if (params.size) action += (/\?/.test(action) ? "&" : "?") + params;
 
+            let url = new URL(action, location.href);
             elt._htmx.preload = {
                 prefetch: fetch(action, ctx.request),
-                action: action,
+                action: url.origin === location.origin ? url.pathname + url.search : url.href,
                 expiresAt: Date.now() + timeout
             };
 
@@ -3476,35 +3457,20 @@ var htmx = (() => {
     let activeCount = 0;
     let activeAborts = new Set();
 
-    // FIX: removed `historyUpdating` flag. The original used this to distinguish
-    // between the intercept being aborted by htmx's pushState vs the user clicking
-    // the stop button, and would re-hijack listenForNavigate() on history updates.
-    // This was fragile — the abort from navigation.navigate() fires asynchronously
-    // (as a microtask), so the flag was already reset to false by the time the abort
-    // handler ran. Instead we now call stopIndicator() pre-emptively in
-    // htmx_before_history_update before the pushState abort can fire, making the
-    // flag unnecessary entirely.
-
     let cleanupNavigation = null;
 
     function shouldShowIndicator(elt) {
-        if (api.attributeValue(elt, 'hx-browser-indicator') === 'true') return true;
+        let val = api.attributeValue(elt, 'hx-browser-indicator');
+        if (val != null && val !== 'false') return true;
         if (htmx.config.boostBrowserIndicator && elt._htmx?.boosted) return true;
         return false;
     }
 
     function listenForNavigate() {
         navigation.addEventListener('navigate', (event) => {
-            // FIX: added canIntercept guard. Without this, calling event.intercept()
-            // on a non-interceptable navigation (e.g. cross-origin) throws an error.
             if (!event.canIntercept) return;
 
-            // FIX: capture history.state before the intercept. navigation.navigate()
-            // with {history:'replace'} wipes history.state to null on the replaced
-            // entry. This meant that when the user pressed Back, popstate fired with
-            // event.state === null, htmx's check `event.state.htmx` failed, and
-            // __restoreHistory() was never called — leaving stale page content.
-            // We save it here so we can restore it in cleanupNavigation.
+            // save state before intercept (navigation.navigate() with {history:'replace'} wipes it)
             let savedState = history.state;
 
             let hideBrowserIndicator;
@@ -3514,32 +3480,18 @@ var htmx = (() => {
                 focusReset: 'manual'
             });
 
-            let abortHandler = () => {
-                // FIX: simplified abort handler — no more historyUpdating branch.
-                // The only time we reach here now is if the user clicks the browser
-                // stop button, because htmx_before_history_update calls stopIndicator()
-                // (which nulls cleanupNavigation and resolves the indicator) before
-                // htmx's pushState fires its own navigate event that would abort this
-                // signal. So if we get here with activeCount > 0, it's a genuine stop.
+            event.signal.addEventListener('abort', () => {
                 if (activeCount > 0) {
                     activeAborts.forEach(abort => abort());
                     activeAborts.clear();
                     activeCount = 0;
                 }
-                // FIX: always null cleanupNavigation on abort regardless of activeCount,
-                // so stopIndicator() doesn't try to call an already-aborted handler.
                 cleanupNavigation = null;
-            };
-            event.signal.addEventListener('abort', abortHandler);
+            });
 
             cleanupNavigation = () => {
                 hideBrowserIndicator();
-                // FIX: restore the saved history.state after resolving the intercept.
-                // We do this AFTER calling hideBrowserIndicator() because calling
-                // history.replaceState() while the Navigation API intercept is still
-                // pending immediately aborts the intercept signal — killing the browser
-                // loading indicator prematurely. By resolving first then restoring,
-                // the indicator completes its full lifecycle before we touch history.
+                // restore after resolving (replaceState during a pending intercept aborts the signal early)
                 history.replaceState(savedState, '');
             };
         }, {once: true});
@@ -3563,34 +3515,16 @@ var htmx = (() => {
         },
 
         htmx_before_history_update: () => {
-            // FIX: replaced historyUpdating=true with a direct stopIndicator() call.
-            // htmx is about to call history.pushState() for the new URL. That pushState
-            // fires a navigate event of type 'push' which aborts our current replace
-            // intercept's signal. If we let that abort fire naturally, the abort handler
-            // would see activeCount > 0 and incorrectly treat it as a stop-button press,
-            // aborting all in-flight requests. By calling stopIndicator() here first we:
-            //   1. Resolve hideBrowserIndicator() — stops the browser spinner cleanly
-            //   2. Restore history.state on the current entry BEFORE htmx pushes the
-            //      new entry, so the current entry retains {htmx:true} and Back works
-            //   3. Null cleanupNavigation so the subsequent abort is a no-op
+            // stop indicator before htmx pushState fires a navigate event that would abort it
             stopIndicator();
         },
-
-        // FIX: removed htmx_after_history_update entirely — it only reset historyUpdating
-        // to false which is no longer needed.
 
         htmx_before_request: (elt, detail) => {
             if (!shouldShowIndicator(elt)) return;
             detail.ctx._browserIndicator = true;
             activeCount++;
             if (activeCount === 1) startIndicator();
-            // FIX: moved activeAborts.add to AFTER startIndicator(). Previously it was
-            // before startIndicator(), which meant when navigation.navigate() fired its
-            // navigate event synchronously and then aborted the previous intercept, the
-            // abort handler would find the new request's abort already in activeAborts
-            // and call it immediately — cancelling the request before it even started.
-            // Adding it after startIndicator() means activeAborts is empty when the
-            // abort fires during navigation.navigate(), so nothing gets incorrectly cancelled.
+            // add abort after startIndicator() so it isn't present when navigate fires during navigation.navigate()
             if (detail.ctx.request?.abort) activeAborts.add(detail.ctx.request.abort);
         },
 
@@ -3621,9 +3555,9 @@ var htmx = (() => {
 //           hx-ext="download">Download</button>
 //
 // Events:
-//   htmx:download:start    {total}
-//   htmx:download:progress {loaded, total, percent}
-//   htmx:download:complete {filename, size}
+//   htmx:download:start    {total, ctx}
+//   htmx:download:progress {loaded, total, percent, ctx}
+//   htmx:download:complete {filename, size, ctx}
 //==========================================================
 (() => {
     let api;
@@ -3635,20 +3569,24 @@ var htmx = (() => {
         htmx_before_response: (elt, {ctx}) => {
             let downloadUrl = ctx.response.headers.get('HX-Download');
             if (downloadUrl) {
-                (async () => streamDownload(ctx.sourceElement, await fetch(downloadUrl), downloadUrl))();
+                (async () => streamDownload(ctx, await fetch(downloadUrl), downloadUrl))();
                 return;
             }
             let cd = ctx.response.headers.get('Content-Disposition');
             if (ctx.swap !== 'download' && !cd?.includes('attachment')) return;
-            streamDownload(ctx.sourceElement, ctx.response.raw, ctx.request.action);
+            // a download has no fixed duration, so drop the request timeout and
+            // hand core a promise so it holds the request until we finish
+            clearTimeout(ctx.requestTimeout);
+            ctx.extensionPromise = streamDownload(ctx, ctx.response.raw, ctx.request.action);
             return false;
         }
     });
 
-    function streamDownload(sourceElement, response, url) {
-        (async () => {
+    function streamDownload(ctx, response, url) {
+        let sourceElement = ctx.sourceElement;
+        return (async () => {
             let total = +response.headers.get('Content-Length') || null;
-            api.triggerHtmxEvent(sourceElement, 'htmx:download:start', {total});
+            api.triggerHtmxEvent(sourceElement, 'htmx:download:start', {total, ctx});
             let reader = response.body.getReader();
             let chunks = [], loaded = 0;
             while (true) {
@@ -3657,7 +3595,7 @@ var htmx = (() => {
                 chunks.push(value);
                 loaded += value.length;
                 api.triggerHtmxEvent(sourceElement, 'htmx:download:progress', {
-                    loaded, total,
+                    loaded, total, ctx,
                     percent: total ? Math.round(loaded / total * 100) : null
                 });
             }
@@ -3668,15 +3606,21 @@ var htmx = (() => {
             let blobUrl = URL.createObjectURL(blob);
             Object.assign(document.createElement('a'), {href: blobUrl, download: filename}).click();
             URL.revokeObjectURL(blobUrl);
-            api.triggerHtmxEvent(sourceElement, 'htmx:download:complete', {filename, size: blob.size});
+            api.triggerHtmxEvent(sourceElement, 'htmx:download:complete', {filename, size: blob.size, ctx});
         })();
     }
 
     function parseFilename(headers, url) {
         let cd = headers.get('Content-Disposition');
         if (cd) {
-            let match = cd.match(/filename\*?=['"]?(?:UTF-8'')?([^'";]+)/i);
-            if (match) return decodeURIComponent(match[1]);
+            // RFC 6266 / 5987: filename*=UTF-8''... takes precedence over filename=
+            let star = cd.match(/filename\*\s*=\s*(?:UTF-8'')?([^;]+)/i);
+            if (star) {
+                let raw = star[1].trim().replace(/^["']|["']$/g, '');
+                try { return decodeURIComponent(raw); } catch { /* fall through */ }
+            }
+            let ascii = cd.match(/filename\s*=\s*(?:UTF-8'')?(?:"([^"]+)"|([^;]+))/i);
+            if (ascii) return (ascii[1] || ascii[2]).trim();
         }
         return url.split('/').pop().split('?')[0] || 'download';
     }
@@ -3692,13 +3636,13 @@ var htmx = (() => {
 
     let api;
 
-    function insertOptimisticContent(ctx) {
-        ctx.optimistic = api.attributeValue(ctx.sourceElement, "hx-optimistic");
-        if (!ctx.optimistic) {
+    function insertPendingContent(ctx) {
+        ctx.pending = api.attributeValue(ctx.sourceElement, "hx-pending");
+        if (!ctx.pending) {
             return
         }
 
-        let sourceElt = document.querySelector(ctx.optimistic);
+        let sourceElt = document.querySelector(ctx.pending);
         if (!sourceElt) return;
 
         let target = ctx.target;
@@ -3708,77 +3652,78 @@ var htmx = (() => {
         }
         if (!target) return;
 
-        // Create optimistic div with reset styling
-        let optimisticDiv = document.createElement('div');
-        optimisticDiv.style.cssText = 'all: initial';
-        optimisticDiv.classList.add('hx-optimistic');
-        optimisticDiv.innerHTML = sourceElt.innerHTML;
+        // Create pending div with reset styling
+        let pendingDiv = document.createElement('div');
+        pendingDiv.style.cssText = 'all: initial';
+        pendingDiv.classList.add('hx-pending');
+        let sourceNodes = sourceElt instanceof HTMLTemplateElement ? sourceElt.content.childNodes : sourceElt.childNodes;
+        for (let child of sourceNodes) pendingDiv.appendChild(child.cloneNode(true));
 
         // Set data-* for each request param
-        if (ctx.optimisticBody) {
-            let keys = new Set(ctx.optimisticBody.keys());
+        if (ctx.pendingBody) {
+            let keys = new Set(ctx.pendingBody.keys());
             for (let k of keys) {
-                let values = ctx.optimisticBody.getAll(k).filter(v => typeof v === 'string');
+                let values = ctx.pendingBody.getAll(k).filter(v => typeof v === 'string');
                 if (!values.length) continue;
                 let val = values.length === 1 ? values[0] : JSON.stringify(values);
                 try {
-                    optimisticDiv.dataset[k] = val;
+                    pendingDiv.dataset[k] = val;
                 } catch (e) {
                     try {
-                        optimisticDiv.setAttribute('data-' + k, val);
+                        pendingDiv.setAttribute('data-' + k, val);
                     } catch (e2) { /* truly invalid name, skip */ }
                 }
             }
         }
 
         let swapStyle = normalizeSwapStyle(ctx.swap);
-        ctx.optHidden = [];
+        ctx.pendingHidden = [];
 
         if (swapStyle === 'innerHTML') {
             // Hide children of target
             for (let child of target.children) {
                 child.style.display = 'none';
-                ctx.optHidden.push(child);
+                ctx.pendingHidden.push(child);
             }
-            target.appendChild(optimisticDiv);
+            target.appendChild(pendingDiv);
         } else if (['beforebegin', 'afterbegin', 'beforeend', 'afterend'].includes(swapStyle)) {
-            target.insertAdjacentElement(swapStyle, optimisticDiv);
+            target.insertAdjacentElement(swapStyle, pendingDiv);
         } else {
             // Assume outerHTML-like behavior, Hide target and insert div after it
             target.style.display = 'none';
-            ctx.optHidden.push(target);
-            target.after(optimisticDiv);
+            ctx.pendingHidden.push(target);
+            target.after(pendingDiv);
         }
-        ctx.optimisticDiv = optimisticDiv;
-        htmx.process(optimisticDiv);
+        ctx.pendingDiv = pendingDiv;
+        htmx.process(pendingDiv);
     }
 
-    function removeOptimisticContent(ctx) {
-        if (!ctx.optimisticDiv) return;
+    function removePendingContent(ctx) {
+        if (!ctx.pendingDiv) return;
 
-        // Remove optimistic div
-        ctx.optimisticDiv.remove();
+        // Remove pending div
+        ctx.pendingDiv.remove();
 
         // Unhide any hidden elements
-        for (let elt of ctx.optHidden) {
+        for (let elt of ctx.pendingHidden) {
             elt.style.display = '';
         }
     }
 
-    htmx.registerExtension('hx-optimistic', {
+    htmx.registerExtension('hx-pending', {
         init: (internalAPI) => { api = internalAPI; },
         htmx_config_request: (elt, detail) => {
             let body = detail.ctx.request.body;
-            if (body?.entries) detail.ctx.optimisticBody = body;
+            if (body?.entries) detail.ctx.pendingBody = body;
         },
         htmx_before_request: (elt, detail) => {
-            insertOptimisticContent(detail.ctx);
+            insertPendingContent(detail.ctx);
         },
         htmx_error : (elt, detail) => {
-            removeOptimisticContent(detail.ctx)
+            removePendingContent(detail.ctx)
         },
         htmx_before_swap : (elt, detail) => {
-            removeOptimisticContent(detail.ctx)
+            removePendingContent(detail.ctx)
         }
     });
 })();
@@ -3831,7 +3776,7 @@ var htmx = (() => {
 // Hooks:
 //   htmx:after:process  find new [hx-live] elements and register them
 //   htmx:before:swap    increment swap depth (defer recomputes)
-//   htmx:swap:finally   decrement, fire one consolidated recompute
+//   htmx:finally:swap   decrement, fire one consolidated recompute
 //   htmx:scope          inject q, wait, trigger, debounce into JS expression scopes
 (() => {
     let api;
@@ -3840,17 +3785,23 @@ var htmx = (() => {
     let dbSym = Symbol();
     let observer = null;
     let recomputeBound = null;
+    let inputBound = null;
     let swaps = 0;
-    let i = 0;
-    let start = 0;
     let warned = false;
 
     const OBSERVE_OPTIONS = { childList: true, subtree: true, attributes: true, characterData: true };
 
+    let inputDebounceId = null;
+
     function ensureActive() {
         if (observer) return;
         recomputeBound = () => schedule();
-        document.addEventListener('input', recomputeBound, true);
+        let inputDelay = htmx.parseInterval(htmx.config.live?.inputDebounce ?? 100) ?? 100;
+        inputBound = () => {
+            clearTimeout(inputDebounceId);
+            inputDebounceId = setTimeout(schedule, inputDelay);
+        };
+        document.addEventListener('input', inputBound, true);
         document.addEventListener('change', recomputeBound, true);
         observer = new MutationObserver(recomputeBound);
         observer.observe(document.documentElement, OBSERVE_OPTIONS);
@@ -3858,31 +3809,31 @@ var htmx = (() => {
 
     function deactivate() {
         if (!observer) return;
-        document.removeEventListener('input', recomputeBound, true);
+        clearTimeout(inputDebounceId);
+        inputDebounceId = null;
+        document.removeEventListener('input', inputBound, true);
+        inputBound = null;
         document.removeEventListener('change', recomputeBound, true);
         observer.disconnect();
         observer = null;
         recomputeBound = null;
+        warned = false;
     }
 
     function schedule() {
         if (pending) return;
         if (swaps > 0) return;
-        let now = Date.now();
-        if (now - start > 1000) {
-            start = now;
-            i = 0;
-            warned = false;
-        }
-        if (++i > 50 && !warned) {
-            console.warn('htmx: hx-live recompute exceeded 50/sec.');
-            warned = true;
-        }
         pending = true;
         queueMicrotask(() => {
             // Detach observer while writing so our own writes don't queue records.
             observer?.disconnect();
+            let startedAt = performance.now();
             fns.forEach(f => f());
+            let elapsed = performance.now() - startedAt;
+            if (!warned && elapsed > 16) {
+                console.warn(`htmx: hx-live expressions took ${elapsed.toFixed(1)}ms.`);
+                warned = true;
+            }
             if (fns.size === 0) {
                 deactivate();
             } else {
@@ -3892,98 +3843,113 @@ var htmx = (() => {
         });
     }
 
-    let BOOLEAN_ATTRS = new Set([
-        'disabled','hidden','required','readonly','open','inert',
-        'multiple','autofocus','novalidate','default','reversed',
-        'loop','muted','controls','autoplay','playsinline',
-        'formnovalidate','async','defer','ismap','typemustmatch',
-        'allowfullscreen','itemscope','nomodule'
-    ]);
-    let PROPERTY_ATTRS = new Set(['checked','value','selected']);
-    let STRINGY_BOOLEAN_ATTRS = new Set(['contenteditable','draggable','spellcheck']);
+    let BOOLEAN_ATTRS = new Set('disabled required readonly open inert multiple autofocus novalidate default reversed loop muted controls autoplay playsinline formnovalidate async defer ismap typemustmatch allowfullscreen itemscope nomodule alpha headingreset'.split(' '));
+    let PROPERTY_BINDING_ATTRS = new Set('checked value selected hidden'.split(' '));
+    let STRING_BOOLEAN_ATTRS = new Set('contenteditable draggable spellcheck writingsuggestions'.split(' '));
+    let NUMERIC_ATTRS = new Set('tabindex colspan rowspan maxlength minlength size span start rows cols width height min max step low high optimum'.split(' '));
 
-    /**
-     * Get or set an attribute, class, or property-backed value on one or more elements.
-     *
-     * @param {Element[]} elts - Target elements.
-     * @param {string} name - Class (`.foo`), `'class'`, or attribute name.
-     * @param {*} [value] - Value to set. Omit for getter (reads from first element).
-     * @returns {*} Getter result; setter returns nothing.
-     *
-     * @example
-     * attr('hidden')                  // boolean: is hidden present?
-     * attr('hidden', true)            // set hidden=""
-     * attr('.active')                 // boolean: has class .active?
-     * attr('.active', cond)           // add/remove class
-     * attr('class', 'foo bar')        // multi-class string
-     * attr('class', { active: cond }) // multi-class object
-     * attr('aria-expanded', open)     // ARIA: always "true"/"false"
-     * attr('value', 'hello')          // sync DOM property + attribute
-     * attr('contenteditable', false)  // "false", not removed
-     * attr('data-x', null)            // remove attribute
-     */
-    function applyAttr(elts, name, ...rest) {
-        let isClass = name.startsWith('.');
-        let isMultiClass = name === 'class';
-        let isAria = name.startsWith('aria-');
-        let isPropAttr = PROPERTY_ATTRS.has(name);
+    function normalizeAttrName(elt, name) {
+        return elt instanceof HTMLElement ? name.toLowerCase() : name;
+    }
 
-        if (rest.length === 0) {
-            let e = elts[0];
-            if (!e) return undefined;
-            if (isClass) return e.classList.contains(name.slice(1));
-            if (isMultiClass) return e.getAttribute('class');
-            if (isAria) return e.getAttribute(name) === 'true';
-            if (BOOLEAN_ATTRS.has(name)) return e.hasAttribute(name);
-            if (isPropAttr) return e[name];
-            return e.getAttribute(name);
+    function readAttr(element, name) {
+        name = normalizeAttrName(element, name);
+        if (name.startsWith('aria-')) return readAria(element, name.slice(5));
+        if (name.startsWith('data-')) return readData(element, name);
+        if (name === 'value' && (element.type === 'number' || element.type === 'range')) {
+            return element.value === '' ? null : element.valueAsNumber;
         }
+        if (PROPERTY_BINDING_ATTRS.has(name)) return element[name];
+        if (BOOLEAN_ATTRS.has(name) || name.startsWith('shadowroot') && name !== 'shadowrootmode' && name !== 'shadowrootslotassignment') return element.hasAttribute(name);
+        let value = element.getAttribute(name);
+        if (value != null && STRING_BOOLEAN_ATTRS.has(name)) try { return JSON.parse(value.toLowerCase()); } catch {}
+        if (NUMERIC_ATTRS.has(name) && value?.trim() && isFinite(value)) return +value;
+        return value;
+    }
 
-        let value = rest[0];
-        for (let e of elts) {
-            if (isClass) {
-                e.classList.toggle(name.slice(1), !!value);
-                if (e.classList.length === 0) e.removeAttribute('class');
-            } else if (isMultiClass) {
-                applyMultiClass(e, value);
-            } else if (isAria) {
-                // Strings and numbers pass through (e.g. aria-current="page",
-                // aria-pressed="mixed", aria-valuenow="50"). Other values coerce
-                // to "true"/"false". Never removed.
-                let attrVal = (typeof value === 'string' || typeof value === 'number')
-                    ? String(value)
-                    : (value ? 'true' : 'false');
-                e.setAttribute(name, attrVal);
-            } else if (isPropAttr) {
-                if (value === false || value == null) {
-                    e[name] = (typeof e[name] === 'boolean') ? false : '';
-                    e.removeAttribute(name);
-                } else if (value === true) {
-                    e[name] = true;
-                    e.setAttribute(name, '');
-                } else {
-                    e[name] = value;
-                    e.setAttribute(name, String(value));
+    function writeAttr(element, name, value) {
+        name = normalizeAttrName(element, name);
+        if (typeof value === 'function') {
+            value = value(readAttr(element, name));
+            if (typeof value?.then === 'function') throw new TypeError('hx-live: assignment returned a promise');
+        }
+        if (name.startsWith('aria-')) {
+            writeAria(element, name.slice(5), value);
+        } else if (name.startsWith('data-')) {
+            writeData(element, name, value);
+        } else if (PROPERTY_BINDING_ATTRS.has(name)) {
+            applyPropertyBinding(element, name, value);
+        } else if (BOOLEAN_ATTRS.has(name) || name.startsWith('shadowroot') && name !== 'shadowrootmode' && name !== 'shadowrootslotassignment') {
+            element.toggleAttribute(name, !!value);
+        } else if (value == null) {
+            element.removeAttribute(name);
+        } else {
+            element.setAttribute(name, String(value));
+        }
+    }
+
+    function writeTargets(elts, target) {
+        return target ? new Set(elts.map(target)) : elts;
+    }
+
+    function attrName(state, prop) {
+        let prefix = state.prefix;
+        return prefix + (prefix === 'data-' ? camelToKebab(prop) : prefix ? prop.toLowerCase() : prop);
+    }
+
+    function targetFor(state, elt, name) {
+        if (!state.cascades) return state.prefix ? elt.hasAttribute(name) && elt : elt;
+        while (elt && !elt.hasAttribute(name)) elt = elt.parentElement;
+        return elt;
+    }
+
+    function writeProxy(state, prop, value, remove) {
+        if (typeof prop !== 'string') return false;
+        let name = attrName(state, prop);
+        writeTargets(state.elts, state.cascades && (elt => targetFor(state, elt, name) || !remove && elt))
+            .forEach(elt => elt && writeAttr(elt, name, value));
+        return true;
+    }
+
+    let attrHandler = {
+        get: (state, prop) => {
+            if (!state.prefix && prop === 'class') return state.scope.class;
+            if (typeof prop !== 'string') return undefined;
+            let name = attrName(state, prop);
+            let target = state.elts[0] && targetFor(state, state.elts[0], name);
+            return target ? readAttr(target, name) : undefined;
+        },
+        set: (state, prop, value) => writeProxy(state, prop, value),
+        deleteProperty: (state, prop) => writeProxy(state, prop, undefined, true),
+        has: (state, prop) => state.prefix === 'data-' && typeof prop === 'string' &&
+            !!state.elts[0] && !!targetFor(state, state.elts[0], attrName(state, prop)),
+        ownKeys: state => {
+            if (state.prefix !== 'data-') return [];
+            let result = [], seen = new Set();
+            for (let node = state.elts[0]; node; node = state.cascades ? node.parentElement : null) {
+                for (let key of Object.keys(node.dataset)) if (key !== 'htmxPowered' && !seen.has(key)) {
+                    seen.add(key);
+                    result.push(key);
                 }
-            } else if (BOOLEAN_ATTRS.has(name)) {
-                if (value) e.setAttribute(name, '');
-                else e.removeAttribute(name);
-            } else if (STRINGY_BOOLEAN_ATTRS.has(name)) {
-                if (value === null || value === undefined) e.removeAttribute(name);
-                else if (value === true) e.setAttribute(name, 'true');
-                else if (value === false) e.setAttribute(name, 'false');
-                else e.setAttribute(name, String(value));
-            } else {
-                if (value === null || value === undefined || value === false) e.removeAttribute(name);
-                else e.setAttribute(name, value === true ? '' : String(value));
+            }
+            return result;
+        },
+        getOwnPropertyDescriptor: (state, prop) => {
+            if (state.prefix !== 'data-' || typeof prop !== 'string' || prop === 'htmxPowered') return;
+            if (state.elts[0] && targetFor(state, state.elts[0], attrName(state, prop))) {
+                return { enumerable: true, configurable: true };
             }
         }
+    };
+
+    function makeAttrProxy(elts, cascades, scope, prefix = '') {
+        return new Proxy({ elts, cascades, scope, prefix }, attrHandler);
     }
 
     function applyStyleBinding(elt, value) {
         let prop = api.htmxProp(elt);
         let oldManaged = prop.liveStyles || new Set();
-        let newManaged = new Set();
+        let styles = [];
 
         if (typeof value === 'string') {
             for (let decl of value.split(';')) {
@@ -3991,20 +3957,20 @@ var htmx = (() => {
                 if (idx < 0) continue;
                 let k = decl.slice(0, idx).trim();
                 let v = decl.slice(idx + 1).trim();
-                if (k) {
-                    newManaged.add(k);
-                    elt.style.setProperty(k, v);
-                }
+                if (k) styles.push([k, v]);
             }
         } else if (value && typeof value === 'object') {
             for (let [k, v] of Object.entries(value)) {
-                let cssProp = camelToKebab(k);
-                newManaged.add(cssProp);
-                if (v == null || v === '') elt.style.removeProperty(cssProp);
-                else elt.style.setProperty(cssProp, String(v));
+                styles.push([camelToKebab(k), v == null || v === '' ? null : String(v)]);
             }
         }
+
+        let newManaged = new Set(styles.map(([k]) => k));
         for (let k of oldManaged) if (!newManaged.has(k)) elt.style.removeProperty(k);
+        for (let [k, v] of styles) {
+            if (v == null) elt.style.removeProperty(k);
+            else elt.style.setProperty(k, v);
+        }
         if (elt.style.length === 0) elt.removeAttribute('style');
         prop.liveStyles = newManaged;
     }
@@ -4013,72 +3979,223 @@ var htmx = (() => {
         return s.replace(/[A-Z]/g, m => '-' + m.toLowerCase());
     }
 
-    // `data.foo` reads/writes to closest ancestor with `data-foo`.
-    // `has` trap lets `hx-on:click="with (data) { x++; y-- }"` work: data-* keys
-    // bind to the proxy, all other identifiers fall through to outer scope.
-    function makeDataProxy(elt) {
-        return new Proxy({}, {
-            get: (_, prop) => {
-                if (typeof prop !== 'string') return undefined;
-                let kebab = camelToKebab(prop);
-                let ancestor = elt.closest('[data-' + kebab + ']');
-                if (!ancestor) return undefined;
-                let raw = ancestor.dataset[prop];
-                try { return JSON.parse(raw); } catch { return raw; }
-            },
-            set: (_, prop, val) => {
-                if (typeof prop !== 'string') return false;
-                let kebab = camelToKebab(prop);
-                let target = elt.closest('[data-' + kebab + ']') || elt;
-                target.dataset[prop] = typeof val === 'string' ? val : JSON.stringify(val);
-                return true;
-            },
-            has: (_, prop) => {
-                if (typeof prop !== 'string') return false;
-                let kebab = camelToKebab(prop);
-                return !!elt.closest('[data-' + kebab + ']');
-            },
-            ownKeys: () => {
-                let result = [];
-                let seen = new Set();
-                for (let node = elt; node; node = node.parentElement) {
-                    for (let key of Object.keys(node.dataset)) {
-                        if (key !== 'htmxPowered' && !seen.has(key)) {
-                            seen.add(key);
-                            result.push(key);
-                        }
-                    }
+    function parseJSON(value) {
+        try { return JSON.parse(value); } catch { return value; }
+    }
+
+    function readData(elt, name) {
+        let raw = elt.getAttribute(name);
+        return raw === null ? undefined : parseJSON(raw);
+    }
+
+    // Protect quoted text and regex literals, then recurse into template expressions.
+    let CLASS_TOKEN = /(['"`\/])(?:\\.|(?!\1).)*\1|(?<![.\w$#])class(?=\s*[.?[])/gs;
+
+    function rewriteClass(src) {
+        return src.replace(CLASS_TOKEN, (token, quote) => {
+            if (!quote) return 'attr.class';
+            if (quote === '`') return token.replace(
+                /\$\{((?:[^{}]|\{[^{}]*\})*)\}/g,
+                (_, code) => '${' + rewriteClass(code) + '}'
+            );
+            return token;
+        });
+    }
+
+    let stringAria = new Set('activedescendant details errormessage keyshortcuts label placeholder roledescription valuetext'.split(' '));
+    let listAria = new Set('controls describedby dropeffect flowto labelledby owns relevant'.split(' '));
+    function readClass(elt, name) {
+        return !!elt?.classList.contains(name);
+    }
+
+    function writeClass(elt, name, value) {
+        if (typeof value === 'function') {
+            value = value(readClass(elt, name));
+            if (typeof value?.then === 'function') throw new TypeError('hx-live: assignment returned a promise');
+        }
+        elt.classList.toggle(name, !!value);
+        if (!elt.classList.length) elt.removeAttribute('class');
+    }
+
+    function makeClassProxy(elts, cascades = false) {
+        let first = elts[0];
+        let classTarget = (elt, name) => cascades ? elt.closest('.' + CSS.escape(name)) : elt;
+        let read = name => readClass(first && classTarget(first, name), name);
+        let write = (name, value) => writeTargets(elts, elt => classTarget(elt, name) || elt)
+            .forEach(elt => writeClass(elt, name, value));
+        let methods = {
+            assign(value) {
+                if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                    console.warn('hx-live: class.assign expects an object.', { elts });
+                    return;
                 }
+                writeClasses(write, value);
+            },
+            add: (...classes) => classes.forEach(name => write(name, true)),
+            remove: (...classes) => classes.forEach(name => write(name, false)),
+            contains: read,
+            toggle(name, force) {
+                let result = force ?? !read(name);
+                write(name, current => force ?? !current);
                 return result;
             },
-            getOwnPropertyDescriptor: (_, prop) => {
-                if (typeof prop !== 'string' || prop === 'htmxPowered') return;
-                let kebab = camelToKebab(prop);
-                if (elt.closest('[data-' + kebab + ']')) return { enumerable: true, configurable: true };
+            replace(oldClass, newClass) {
+                if (cascades) {
+                    if (!read(oldClass)) return false;
+                    write(oldClass, false);
+                    write(newClass, true);
+                    return true;
+                }
+                let result;
+                for (let i = 0; i < elts.length; i++) {
+                    let next = elts[i].classList.replace(oldClass, newClass);
+                    if (i === 0) result = next;
+                }
+                return result;
             }
+        };
+        return new Proxy({}, {
+            get: (_, name) => {
+                if (typeof name === 'string' && methods[name]) return methods[name];
+                let list = !cascades && first?.classList;
+                if (list && name in list) {
+                    let member = list[name];
+                    return typeof member === 'function' ? member.bind(list) : member;
+                }
+                if (!first) return name === Symbol.iterator ? () => [][Symbol.iterator]() : undefined;
+                return typeof name === 'string' ? read(name) : undefined;
+            },
+            set: (_, name, value) => {
+                if (typeof name !== 'string') return false;
+                if (!cascades && name === 'value') for (let elt of elts) elt.classList.value = value;
+                else write(name, value);
+                return true;
+            },
+            deleteProperty: (_, name) => {
+                if (typeof name !== 'string') return false;
+                write(name, false);
+                return true;
+            },
+            has: (_, name) => typeof name === 'string' && read(name),
+            ownKeys: () => !cascades && first ? [...first.classList] : [],
+            getOwnPropertyDescriptor: (_, name) => !cascades && read(name)
+                ? { enumerable: true, configurable: true }
+                : undefined
         });
+    }
+
+    function makeStateScope(elts, cascades) {
+        let data, aria, classes, attr;
+        let scope = {
+            get data() { return data ||= makeAttrProxy(elts, cascades, null, 'data-'); },
+            get aria() { return aria ||= makeAttrProxy(elts, cascades, null, 'aria-'); },
+            get class() { return classes ||= makeClassProxy(elts, cascades); },
+            get attr() { return attr ||= makeAttrProxy(elts, cascades, scope); }
+        };
+        return scope;
+    }
+
+    // `closest` reads as a cascading state bag and calls as a selector:
+    //   closest.data.count      nearest owner of data-count
+    //   closest('.card').data   query proxy for the nearest matching ancestor
+    function makeClosest(elts) {
+        let scope;
+        return new Proxy(function () {}, {
+            apply: (_, __, [selector]) => {
+                let out = new Set();
+                for (let elt of elts) {
+                    let match = elt.closest?.(selector);
+                    if (match) out.add(match);
+                }
+                return qProxy([...out]);
+            },
+            get: (_, p) => (scope ||= makeStateScope(elts, true))[p]
+        });
+    }
+
+    function makeExpressionScope(elt) {
+        let local = makeStateScope([elt], false);
+        let closest = makeClosest([elt]);
+        return {
+            q: makeQ(elt),
+            forEvent: (...args) => forEvent(elt, ...args),
+            nextFrame: () => new Promise(r => requestAnimationFrame(r)),
+            trigger: (type, detail, bubbles) => htmx.trigger(elt, type, detail, bubbles),
+            debounce: getDebounce(elt),
+            take: (name, scope) => applyTake([elt], name, scope),
+            toggle: (name, ...values) => applyToggle(elt, name, ...values),
+            attr: local.attr,
+            insert: (pos, html) => insertContent(elt, pos, html),
+            matches: sel => elt.matches(sel),
+            style: elt.style,
+            data: closest.data,
+            aria: local.aria,
+            local,
+            closest
+        };
+    }
+
+    function writeAria(elt, key, value) {
+        let name = 'aria-' + key;
+        if (value == null) elt.removeAttribute(name);
+        else elt.setAttribute(name, listAria.has(key) && Array.isArray(value) ? value.join(' ') : String(value));
+    }
+
+    function readAria(elt, key) {
+        let value = elt?.getAttribute('aria-' + key);
+        if (value == null) return undefined;
+        if (stringAria.has(key)) return value;
+        if (listAria.has(key)) return value.trim() ? value.trim().split(/\s+/) : [];
+        return parseJSON(value);
+    }
+
+    function writeData(elt, name, value) {
+        if (value === undefined) elt.removeAttribute(name);
+        else elt.setAttribute(name, typeof value === 'object' || parseJSON(value) !== value ? JSON.stringify(value) : value);
+    }
+
+    function applyPropertyBinding(elt, name, value) {
+        if (name === 'checked' || name === 'selected') {
+            let present = !!value;
+            elt[name] = present;
+            elt.toggleAttribute(name, present);
+        } else if (value === false || value == null) {
+            elt[name] = typeof elt[name] === 'boolean' ? false : '';
+            elt.removeAttribute(name);
+        } else if (value === true) {
+            elt[name] = true;
+            elt.setAttribute(name, '');
+        } else {
+            elt[name] = value;
+            elt.setAttribute(name, String(value));
+        }
+    }
+
+    function applyClassBinding(elt, name, value) {
+        if (name === 'class') {
+            applyMultiClass(elt, value);
+        } else {
+            writeClass(elt, name.slice(1), value);
+        }
+    }
+
+    function writeClasses(write, value) {
+        let written = [];
+        if (typeof value === 'string') value = { [value]: true };
+        if (value && typeof value === 'object') for (let [classes, enabled] of Object.entries(value)) {
+            for (let name of classes.trim().split(/\s+/).filter(Boolean)) {
+                written.push(name);
+                write(name, !!enabled);
+            }
+        }
+        return written;
     }
 
     function applyMultiClass(elt, value) {
         let prop = api.htmxProp(elt);
         let oldManaged = prop.liveClasses || new Set();
-        let newManaged = new Set();
-
-        if (typeof value === 'string') {
-            for (let c of value.trim().split(/\s+/).filter(Boolean)) {
-                newManaged.add(c);
-                elt.classList.add(c);
-            }
-        } else if (value && typeof value === 'object') {
-            for (let [key, cond] of Object.entries(value)) {
-                for (let c of key.trim().split(/\s+/).filter(Boolean)) {
-                    newManaged.add(c);
-                    elt.classList.toggle(c, !!cond);
-                }
-            }
-        }
-        for (let c of oldManaged) if (!newManaged.has(c)) elt.classList.remove(c);
-        if (elt.classList.length === 0) elt.removeAttribute('class');
+        let newManaged = new Set(writeClasses((name, value) => writeClass(elt, name, value), value));
+        for (let c of oldManaged) if (!newManaged.has(c)) writeClass(elt, c, false);
         prop.liveClasses = newManaged;
     }
 
@@ -4091,7 +4208,7 @@ var htmx = (() => {
             : scope.nodeType ? scope : null;
         let sources = root
             ? [root, ...root.querySelectorAll(auto)]
-            : document.querySelectorAll(typeof scope === 'string' ? scope : scope?.from || auto);
+            : targets.length ? document.querySelectorAll(typeof scope === 'string' ? scope : scope?.from || auto) : [];
         let targetSet = new Set(targets);
         for (let s of sources) {
             if (targetSet.has(s)) continue;
@@ -4113,21 +4230,20 @@ var htmx = (() => {
 
     function forEvent(elt, ...args) {
         let target = elt || document;
-        for (let a of args) if (a?.nodeType) target = a;
+        for (let a of args) if (a?.addEventListener) target = a;
         return new Promise(resolve => {
             let cleanups = [], done = false;
             let fire = v => { if (done) return; done = true; for (let c of cleanups) c(); resolve(v); };
             for (let a of args) {
-                if (a == null || a?.nodeType) continue;
+                if (a == null || a?.addEventListener) continue;
                 let ms = typeof a === 'number' ? a
                     : (typeof a === 'string' ? htmx.parseInterval(a) : undefined);
-                if (ms !== undefined && ms > 0) {
+                if (ms > 0) {
                     let id = setTimeout(() => fire(a), ms);
                     cleanups.push(() => clearTimeout(id));
                 } else if (typeof a === 'string') {
-                    let h = evt => fire(evt);
-                    target.addEventListener(a, h, { once: true });
-                    cleanups.push(() => target.removeEventListener(a, h));
+                    target.addEventListener(a, fire, { once: true });
+                    cleanups.push(() => target.removeEventListener(a, fire));
                 }
             }
         });
@@ -4136,27 +4252,27 @@ var htmx = (() => {
     /**
      * Toggle or cycle a class, ARIA attribute, or attribute on an element.
      *
-     * @param {string} name - Class (`.foo`) or attribute name.
-     * @param {string|string[]} [values] - Cycle list (pipe-delimited string or array). Omit for binary flip.
      * @param {Element} element - DOM element to mutate.
+     * @param {string} name - Class (`.foo`) or attribute name.
+     * @param {...(string|string[])} values - Cycle list, as separate arguments, a pipe-delimited string, or an array. Omit for binary flip.
      *
      * @example
      * toggle('.active')                      // toggle class
-     * toggle('aria-expanded')                // flip "true" ↔ "false"
+     * toggle('aria-expanded')                // flip "true" <-> "false"
      * toggle('hidden')                       // toggle attribute presence
-     * toggle('data-view', 'grid|list|table') // cycle attribute through values
+     * toggle('data-view', 'grid', 'list')    // cycle attribute through values
+     * toggle('data-view', 'grid|list|table') // same, pipe-delimited
      * toggle('.size', 'sm|md|lg')            // cycle classes (one at a time)
-     * toggle('data-open', 'on|')             // 'on' ↔ absent slot
+     * toggle('data-open', 'on|')             // 'on' <-> absent slot
      */
-    function applyToggle(name, values, element) {
+    function applyToggle(element, name, ...values) {
         let isClass = name.startsWith('.');
         let key = isClass ? name.slice(1) : name;
         let isAria = name.startsWith('aria-');
-        let asArray = values && (typeof values === 'string'
-            ? values.split('|').map(v => v.trim())
-            : values);
+        let list = values.length > 1 ? values : values[0];
+        if (typeof list === 'string') list = list.split('|').map(value => value.trim());
 
-        if (!asArray) {
+        if (!list) {
             if (isClass) element.classList.toggle(key);
             else if (isAria) {
                 let cur = element.getAttribute(name);
@@ -4167,16 +4283,14 @@ var htmx = (() => {
             return;
         }
         if (isClass) {
-            let cur = asArray.findIndex(v => v && element.classList.contains(v));
-            if (cur >= 0) element.classList.remove(asArray[cur]);
-            let next = asArray[(cur + 1) % asArray.length];
+            let cur = list.findIndex(v => v && element.classList.contains(v));
+            if (cur >= 0) element.classList.remove(list[cur]);
+            let next = list[(cur + 1) % list.length];
             if (next) element.classList.add(next);
         } else {
-            let curVal = element.getAttribute(name) ?? '';
-            let cur = asArray.indexOf(curVal);
-            let next = asArray[(cur + 1) % asArray.length];
-            if (next === '') element.removeAttribute(name);
-            else element.setAttribute(name, next);
+            let cur = list.indexOf(readAttr(element, name) ?? '');
+            let next = list[(cur + 1) % list.length];
+            writeAttr(element, name, next === '' ? undefined : next);
         }
     }
 
@@ -4263,13 +4377,33 @@ var htmx = (() => {
         };
     }
 
-    let arrayMethods = new Set(['map', 'filter', 'reduce', 'reduceRight', 'forEach', 'some', 'every',
-        'find', 'findIndex', 'findLast', 'findLastIndex', 'flatMap', 'flat',
-        'slice', 'indexOf', 'lastIndexOf', 'includes', 'join', 'at']);
+    let arrayMethods = 'map filter reduce reduceRight forEach some every find findIndex findLast findLastIndex flatMap flat slice indexOf lastIndexOf includes join at'.split(' ');
 
     let positions = { before: 'beforebegin', after: 'afterend', start: 'afterbegin', end: 'beforeend' };
 
+    function insertContent(elt, pos, html) {
+        let parent = elt.parentElement;
+        if (pos === 'into') elt.innerHTML = html;
+        else if (pos === 'replace') elt.outerHTML = html;
+        else elt.insertAdjacentHTML(positions[pos], html);
+        htmx.process(parent);
+    }
+
+    // Shared rather than a fresh closure per access, so an empty selection has a
+    // stable identity and allocates nothing.
+    let noop = () => undefined;
+
+    // Find a DOM member's descriptor without invoking it. Reading the value off a
+    // prototype would call accessors with the wrong `this` and throw.
+    function domDescriptor(name) {
+        for (let proto = HTMLElement.prototype; proto; proto = Object.getPrototypeOf(proto)) {
+            let d = Object.getOwnPropertyDescriptor(proto, name);
+            if (d) return d;
+        }
+    }
+
     function qProxy(elts) {
+        let local, closest;
         let proxy = new Proxy({}, {
             get: (_, p) => {
                 if (p === 'count') return elts.length;
@@ -4277,27 +4411,40 @@ var htmx = (() => {
                 if (p === Symbol.iterator) return () => elts.values();
                 if (p === 'q') return s => {
                     let out = new Set();
-                    for (let e of elts) for (let r of makeQ(e, e)(s).arr()) out.add(r);
+                    let isPositional = /^(next|previous)\s/.test(s);
+                    for (let e of elts) for (let r of makeQ(e, isPositional ? e.parentElement : e)(s).arr()) out.add(r);
                     return qProxy([...out]);
                 };
                 if (p === 'trigger') return (t, d, b) => { elts.forEach(e => htmx.trigger(e, t, d, b)); return proxy; };
-                if (p === 'insert') return (pos, s) => { elts.forEach(e => e.insertAdjacentHTML(positions[pos], s)); return proxy; };
+                if (p === 'insert') return (pos, s) => { elts.forEach(e => insertContent(e, pos, s)); return proxy; };
                 if (p === 'take') return (name, scope) => { applyTake(elts, name, scope); return proxy; };
-                if (p === 'toggle') return (name, values) => { elts.forEach(e => applyToggle(name, values, e)); return proxy; };
-                if (p === 'attr') return (name, ...rest) => {
-                    if (rest.length === 0) return applyAttr(elts, name);
-                    applyAttr(elts, name, ...rest);
-                    return proxy;
-                };
-                if (p === 'data') return elts[0] ? makeDataProxy(elts[0]) : undefined;
-                if (arrayMethods.has(p)) return elts[p].bind(elts);
+                if (p === 'toggle') return (name, ...values) => { elts.forEach(e => applyToggle(e, name, ...values)); return proxy; };
+                if (p === 'attr' || p === 'class' || p === 'aria') {
+                    return (local ||= makeStateScope(elts, false))[p];
+                }
+                if (p === 'data') return (closest ||= makeClosest(elts)).data;
+                if (p === 'local') return local ||= makeStateScope(elts, false);
+                if (p === 'closest') return closest ||= makeClosest(elts);
+                if (arrayMethods.includes(p)) return elts[p].bind(elts);
+                // if no elts, look up name in DOM api and determine if it's a function
+                if (!elts.length) return typeof domDescriptor(p)?.value === 'function' ? noop : undefined;
                 let v = elts[0]?.[p];
                 if (typeof v === 'function') return (...a) => elts.map(e => e[p](...a))[0];
                 if (v && typeof v === 'object') return qProxy(elts.map(e => e[p]));
                 return v;
             },
-            set: (_, p, v) => {
-                elts.forEach(e => e[p] = v);
+            set: (_, prop, value) => {
+                elts.forEach(elt => {
+                    let current = elt[prop];
+                    if (current == null || typeof current === 'function') elt[prop] = value;
+                    else if (typeof value === 'function') {
+                        let next = value(current);
+                        if (typeof next?.then === 'function') throw new TypeError('hx-live: assignment returned a promise');
+                        elt[prop] = next;
+                    } else {
+                        elt[prop] = value;
+                    }
+                });
                 schedule();
                 return true;
             }
@@ -4305,7 +4452,7 @@ var htmx = (() => {
         return proxy;
     }
 
-    let liveQuery, bindPrefixes, bodyAttrs;
+    let liveQuery, bindPrefixes, hxLiveNames;
 
     function buildLiveQuery() {
         let mc = htmx.config.metaCharacter || ':';
@@ -4316,17 +4463,17 @@ var htmx = (() => {
         if (extra === undefined) {
             if (window.Alpine) {
                 extra = '';
-                console.warn('hx-live: Alpine.js detected — ":" short-form bindings disabled. Set htmx.config.live.bindPrefix to configure.');
+                console.warn('hx-live: Alpine detected; set config.live.bindPrefix.');
             } else {
                 extra = ':';
             }
         }
         if (extra) bindPrefixes.push(extra);
-        bodyAttrs = ['hx-live'];
-        if (p) bodyAttrs.push(p + 'live');
+        hxLiveNames = ['hx-live'];
+        if (p) hxLiveNames.push(p + 'live');
         let bind = bindPrefixes.map(bp => `starts-with(name(), "${bp}")`).join(' or ');
-        let body = bodyAttrs.map(n => `@${n}`).join(' or ');
-        liveQuery = new XPathEvaluator().createExpression(`.//*[@*[${bind}] or ${body}]`);
+        let effect = hxLiveNames.map(n => `@${n}`).join(' or ');
+        liveQuery = new XPathEvaluator().createExpression(`.//*[@*[${bind}] or ${effect}]`);
     }
 
     function extractBindingName(attrName) {
@@ -4340,43 +4487,26 @@ var htmx = (() => {
         if (!prop?.liveRuns) return;
         for (let run of prop.liveRuns) fns.delete(run);
         delete prop.liveRuns;
-        delete prop.liveRegistered;
-        delete prop.liveAttrs;
+        delete prop.effectRegistered;
+        delete prop.bindings;
     }
 
     function processElement(elt) {
         if (elt.closest('[hx-ignore]')) return;
         let prop = api.htmxProp(elt);
-        if (!prop.liveRegistered) {
-            let bodyAttr = bodyAttrs.find(n => elt.hasAttribute(n));
-            if (bodyAttr) {
-                prop.liveRegistered = true;
-                ensureActive();
-                let code = elt.getAttribute(bodyAttr)
-                let debounce = getDebounce(elt);
-                let run = async () => {
-                    if (!elt.isConnected) {
-                        fns.delete(run);
-                        return;
-                    }
-                    try {
-                        await api.executeJavaScript(elt, { debounce }, code, false);
-                    } catch (e) {
-                        if (e !== dbSym) console.error('htmx: hx-live expression threw', e, { elt });
-                    }
-                };
-                fns.add(run);
-                prop.liveRuns = prop.liveRuns || new Set();
-                prop.liveRuns.add(run);
-                run();
+        if (!prop.effectRegistered) {
+            let hxLiveName = hxLiveNames.find(n => elt.hasAttribute(n));
+            if (hxLiveName) {
+                prop.effectRegistered = true;
+                registerLive(elt, elt.getAttribute(hxLiveName));
             }
         }
-        prop.liveAttrs ||= new Set();
+        prop.bindings ||= new Set();
         for (let a of elt.attributes) {
             let name = extractBindingName(a.name);
-            if (!name || prop.liveAttrs.has(name)) continue;
-            prop.liveAttrs.add(name);
-            registerSimpleLive(elt, name, a.value);
+            if (!name || prop.bindings.has(name)) continue;
+            prop.bindings.add(name);
+            registerLive(elt, a.value, name);
         }
     }
 
@@ -4388,32 +4518,33 @@ var htmx = (() => {
         for (node of nodes) processElement(node);
     }
 
-    function registerSimpleLive(elt, attrName, code) {
+    function registerLive(elt, code, attrName) {
         ensureActive();
+        let binding = attrName !== undefined;
         let debounce = getDebounce(elt);
-        let isAsync = /\bawait\b/.test(code);
-        let run = isAsync ? async () => {
+        let hasAwait = /\bawait\b/.test(code);
+        let overlapping = !binding && hasAwait;
+        let isAsync = !binding || hasAwait;
+        let exec;
+        let running = false;
+        let run = async () => {
             if (!elt.isConnected) {
                 fns.delete(run);
                 return;
             }
+            if (overlapping && running) return;
+            running = overlapping;
             try {
-                let value = await api.executeJavaScript(elt, { debounce }, code, true);
-                writeAttrBinding(elt, attrName, value);
-                observer?.takeRecords();
+                exec ||= api.executeJavaScript(elt, { debounce }, code, binding, isAsync, true);
+                let value = isAsync ? await exec() : exec();
+                if (binding) {
+                    writeAttrBinding(elt, attrName, value);
+                    if (isAsync) observer?.takeRecords();
+                }
             } catch (e) {
-                if (e !== dbSym) console.error('htmx: hx-live expression threw', e, { elt, attr: attrName });
-            }
-        } : () => {
-            if (!elt.isConnected) {
-                fns.delete(run);
-                return;
-            }
-            try {
-                let value = api.executeJavaScript(elt, { debounce }, code, true, false);
-                writeAttrBinding(elt, attrName, value);
-            } catch (e) {
-                if (e !== dbSym) console.error('htmx: hx-live expression threw', e, { elt, attr: attrName });
+                if (e !== dbSym) console.error('hx-live expression failed', e, binding ? { elt, attr: attrName } : { elt });
+            } finally {
+                if (overlapping) queueMicrotask(() => running = false);
             }
         };
         fns.add(run);
@@ -4424,37 +4555,50 @@ var htmx = (() => {
     }
 
     function writeAttrBinding(elt, attrName, value) {
-        if (attrName === 'text') { elt.textContent = value == null ? '' : String(value); return; }
-        if (attrName === 'html') { elt.innerHTML = value == null ? '' : String(value); return; }
+        if (typeof value === 'function') throw new TypeError('hx-live: binding returned a function');
+        if (attrName.startsWith('?')) {
+            elt.toggleAttribute(attrName.slice(1), !!value);
+            return;
+        }
+        if (attrName === 'text') {
+            let s = value == null ? '' : String(value);
+            if (elt.textContent !== s) elt.textContent = s;
+            return;
+        }
+        if (attrName === 'html') {
+            let s = value == null ? '' : String(value);
+            if (elt.innerHTML !== s) elt.innerHTML = s;
+            return;
+        }
         if (attrName === 'style') { applyStyleBinding(elt, value); return; }
-        // Everything else (class, .class, aria-*, boolean, property-sync, regular) → applyAttr.
-        applyAttr([elt], attrName, value);
+        if (attrName === 'class' || attrName.startsWith('.')) {
+            applyClassBinding(elt, attrName, value);
+            return;
+        }
+        if (readAttr(elt, attrName) === value) return;
+        writeAttr(elt, attrName, value);
     }
-
-    let asTargets = t => t == null ? []
-        : typeof t === 'string' ? document.querySelectorAll(t)
-        : t.nodeType ? [t]
-        : t;
-
-    htmx.live = {
-        q: s => makeQ(document.documentElement)(s),
-        debounce: makeDebounce(),
-        refresh: () => schedule(),
-        take: (target, name, scope) => applyTake([...asTargets(target)], name, scope),
-        toggle: (target, name, values) => [...asTargets(target)].forEach(e => applyToggle(name, values, e)),
-        attr: (target, name, ...rest) => applyAttr([...asTargets(target)], name, ...rest),
-        forEvent: (...args) => forEvent(null, ...args),
-        nextFrame: () => new Promise(r => requestAnimationFrame(r))
-    };
 
     htmx.registerExtension('hx-live', {
         init: (internalAPI) => {
             api = internalAPI;
+
+            htmx.live = {
+                q: s => makeQ(document.documentElement)(s),
+                debounce: makeDebounce(),
+                refresh: () => schedule(),
+                take: (target, name, scope) => applyTake(htmx.live.q(target).arr(), name, scope),
+                toggle: (target, name, ...values) => htmx.live.q(target).forEach(e => applyToggle(e, name, ...values)),
+                forEvent: (...args) => forEvent(null, ...args),
+                nextFrame: () => new Promise(r => requestAnimationFrame(r))
+            };
+            htmx.live.$ = htmx.live.q;
         },
         htmx_before_cleanup: (elt) => {
             cleanupLive(elt);
         },
         htmx_before_morph_attr: (elt, detail) => {
+            if (!liveQuery) buildLiveQuery();
             if (bindPrefixes.some(p => detail.attrName.startsWith(p))) cleanupLive(elt);
         },
         htmx_after_process: (elt) => {
@@ -4463,25 +4607,462 @@ var htmx = (() => {
         htmx_before_swap: () => {
             swaps++;
         },
-        htmx_swap_finally: () => {
+        htmx_finally_swap: () => {
             if (--swaps === 0 && fns.size > 0) schedule();
         },
         htmx_scope: (elt, detail) => {
-            Object.assign(detail.scope, {
-                q: makeQ(elt),
-                forEvent: (...args) => forEvent(elt, ...args),
-                nextFrame: () => new Promise(r => requestAnimationFrame(r)),
-                trigger: (type, detail, bubbles) => htmx.trigger(elt, type, detail, bubbles),
-                debounce: getDebounce(elt),
-                take: (name, scope) => applyTake([elt], name, scope),
-                toggle: (name, values) => applyToggle(name, values, elt),
-                attr: (name, ...rest) => applyAttr([elt], name, ...rest),
-                insert: (pos, html) => elt.insertAdjacentHTML(positions[pos], html),
-                matches: (sel) => elt.matches(sel),
-                style: elt.style,
-                classList: elt.classList,
-                data: makeDataProxy(elt)
+            let prop = api.htmxProp(elt);
+            Object.assign(detail.scope, prop.liveScope ||= makeExpressionScope(elt));
+            detail.code = rewriteClass(detail.code);
+            if (htmx.config.live?.useDollar) detail.scope.$ = detail.scope.q;
+        }
+    });
+})();
+(() => {
+    let api;
+    let _currentId = null;
+
+    const INDEX_KEY = 'htmx-history-index';
+
+    function cfg() {
+        return htmx.config.historyCache;
+    }
+
+    function prefixSelector(s) {
+        let result = [s];
+        if (htmx.config.prefix) result.push(s.replaceAll('hx-', htmx.config.prefix));
+        return result.join(',');
+    }
+
+    function canUseStorage() {
+        try {
+            sessionStorage.setItem('__htmx_test__', '1');
+            sessionStorage.removeItem('__htmx_test__');
+            return true;
+        } catch (_) { return false; }
+    }
+
+    function genId() {
+        return crypto.randomUUID?.() ?? Math.random().toString(36).slice(2);
+    }
+
+    function getHistoryTarget() {
+        return htmx.find(prefixSelector('[hx-history-elt]')) || document.body;
+    }
+
+    const ATTR_VALUE   = 'data-htmx-history-value';
+    const ATTR_CHECKED = 'data-htmx-history-checked';
+    const ATTR_SCROLL  = 'data-htmx-history-scroll';
+
+    function annotateState(root) {
+        root.querySelectorAll('input, textarea, select').forEach(el => {
+            let type = el.type?.toLowerCase();
+            if (type === 'file' || type === 'password') return;
+            if (type === 'checkbox' || type === 'radio') {
+                if (el.checked) el.setAttribute(ATTR_CHECKED, '1');
+            } else if (el.tagName === 'SELECT' && el.multiple) {
+                let selected = Array.from(el.options).filter(o => o.selected).map(o => o.value);
+                if (selected.length) el.setAttribute(ATTR_VALUE, JSON.stringify(selected));
+            } else if (el.value) {
+                el.setAttribute(ATTR_VALUE, el.value);
+            }
+        });
+        root.querySelectorAll('*').forEach(el => {
+            if (el.scrollTop > 0 || el.scrollLeft > 0)
+                el.setAttribute(ATTR_SCROLL, `${el.scrollTop},${el.scrollLeft}`);
+        });
+    }
+
+    function restoreAnnotations(root) {
+        root.querySelectorAll(`[${ATTR_CHECKED}]`).forEach(el => {
+            el.checked = true;
+            el.removeAttribute(ATTR_CHECKED);
+        });
+        root.querySelectorAll(`[${ATTR_VALUE}]`).forEach(el => {
+            let raw = el.getAttribute(ATTR_VALUE);
+            if (el.tagName === 'SELECT' && el.multiple) {
+                let values = JSON.parse(raw);
+                Array.from(el.options).forEach(o => { o.selected = values.includes(o.value); });
+            } else {
+                el.value = raw;
+            }
+            el.removeAttribute(ATTR_VALUE);
+        });
+        root.querySelectorAll(`[${ATTR_SCROLL}]`).forEach(el => {
+            let [top, left] = el.getAttribute(ATTR_SCROLL).split(',').map(Number);
+            el.scrollTop = top;
+            el.scrollLeft = left;
+            el.removeAttribute(ATTR_SCROLL);
+        });
+    }
+
+    function cleanContent(elt) {
+        let clone = elt.cloneNode(true);
+        clone.querySelectorAll('.htmx-request').forEach(el => el.classList.remove('htmx-request'));
+        clone.querySelectorAll('[disabled][data-disabled-by-htmx]').forEach(el => {
+            el.removeAttribute('disabled');
+            el.removeAttribute('data-disabled-by-htmx');
+        });
+        return clone.outerHTML;
+    }
+
+    // --- Stamp the current history entry with an htmxId and track it ---
+
+    function stampCurrentEntry() {
+        let state = history.state || { htmx: true };
+        let id = state.htmxId;
+        if (!id) {
+            id = genId();
+            history.replaceState({ ...state, htmxId: id }, '', location.href);
+        }
+        _currentId = id;
+    }
+
+    // --- sessionStorage (LRU index of htmxIds) ---
+
+    function readIndex() {
+        try { return JSON.parse(sessionStorage.getItem(INDEX_KEY)) || []; } catch { return []; }
+    }
+
+    function writeIndex(index) {
+        sessionStorage.setItem(INDEX_KEY, JSON.stringify(index));
+    }
+
+    function saveToStorage(htmxId, entry) {
+        if (!canUseStorage() || cfg().size <= 0) return false;
+        let index = readIndex().filter(id => id !== htmxId);
+        while (index.length >= cfg().size) {
+            sessionStorage.removeItem('htmx-history-' + index.shift());
+        }
+        let data = JSON.stringify(entry);
+        while (true) {
+            try {
+                sessionStorage.setItem('htmx-history-' + htmxId, data);
+                index.push(htmxId);
+                writeIndex(index);
+                return true;
+            } catch (e) {
+                if (index.length === 0) return false;
+                sessionStorage.removeItem('htmx-history-' + index.shift());
+            }
+        }
+    }
+
+    function getFromStorage(htmxId) {
+        try { return JSON.parse(sessionStorage.getItem('htmx-history-' + htmxId)); } catch { return null; }
+    }
+
+    // --- save / get ---
+
+
+    function saveCurrentPage(targetId) {
+        targetId = targetId || _currentId;
+        if (!targetId) return;
+        if (htmx.find(prefixSelector('[hx-history="false"]'))) return;
+
+        let target = getHistoryTarget();
+        annotateState(target);
+        let head = document.head.outerHTML;
+        let scroll = window.scrollY;
+        let title = document.title;
+
+        let detail = { target, head };
+        if (api.triggerHtmxEvent(document, 'htmx:history:cache:before:save', detail) === false) return;
+        let content = cleanContent(target);
+        head = detail.head;
+
+        saveToStorage(targetId, { content, head, scroll, title });
+        api.triggerHtmxEvent(document, 'htmx:history:cache:after:save', { content, head, scroll, title });
+    }
+
+    function getCachedContent() {
+        let id = history.state?.htmxId;
+        if (!id) return null;
+        return canUseStorage() ? getFromStorage(id) : null;
+    }
+
+    async function restoreFromCache(item) {
+        let detail = { head: item.head, ready: null };
+        api.triggerHtmxEvent(document, 'htmx:history:cache:before:restore', detail);
+        if (detail.ready) await detail.ready;
+
+        let cachedHTML = item.content;
+        let restoreSwapTarget = getHistoryTarget();
+        let restoreSwapStyle = cfg().swapStyle;
+        let ctx = {
+            sourceElement: document.body,
+            target: restoreSwapTarget,
+            swap: restoreSwapStyle,
+            text: cachedHTML,
+            transition: htmx.config.transitions ?? false
+        };
+        await htmx.swap(ctx);
+
+        document.title = item.title || document.title;
+        requestAnimationFrame(() => {
+            window.scrollTo(0, item.scroll || 0);
+            restoreAnnotations(getHistoryTarget());
+            detail.item = item;
+            api.triggerHtmxEvent(document, 'htmx:history:cache:after:restore', detail);
+        });
+    }
+
+    htmx.registerExtension('history-cache', {
+        init: (internalAPI) => {
+            api = internalAPI;
+            htmx.config.historyCache            ??= {};
+            htmx.config.historyCache.size          ??= 10;
+            htmx.config.historyCache.refreshOnMiss ??= false;
+            htmx.config.historyCache.disable       ??= false;
+            htmx.config.historyCache.swapStyle     ??= 'outerSync';
+            // Only stamp if core already tagged this entry (htmx-navigated page).
+            // If history.state is null this is a fresh/POST-result page - leave it
+            // alone so F5 still triggers the browser's resubmit prompt.
+            if (history.state?.htmx) stampCurrentEntry();
+        },
+
+        // Before core pushes/replaces, save the outgoing page
+        htmx_before_history_update: (elt, detail) => {
+            if (cfg().disable) return;
+            stampCurrentEntry();
+            saveCurrentPage();
+        },
+
+        // After core pushes/replaces, stamp the new entry and track it
+        htmx_after_history_update: () => {
+            if (cfg().disable) return;
+            stampCurrentEntry();
+        },
+
+        htmx_before_history_restore: (elt, detail) => {
+            if (cfg().disable) return;
+
+            let outgoingId = _currentId;
+            let destinationId = history.state?.htmxId;
+
+            if (outgoingId && outgoingId !== destinationId) {
+                saveCurrentPage(outgoingId);
+            }
+
+            if (!destinationId) {
+                stampCurrentEntry();
+            } else {
+                _currentId = destinationId;
+            }
+
+            let item = getCachedContent();
+            if (!item) {
+                let missDetail = { path: detail.path, refreshOnMiss: cfg().refreshOnMiss };
+                api.triggerHtmxEvent(document, 'htmx:history:cache:miss', missDetail);
+                if (missDetail.refreshOnMiss) { location.reload(); return false; }
+                return;
+            }
+
+            let hitDetail = { path: detail.path, item };
+            if (api.triggerHtmxEvent(document, 'htmx:history:cache:hit', hitDetail) === false) return;
+
+            detail.cancelled = true;
+            restoreFromCache(hitDetail.item);
+            return false;
+        }
+    });
+})();
+//==========================================================
+// hx-upsert.js
+//
+// An extension to add 'upsert' swap style that updates
+// existing elements by ID and inserts new ones.
+//
+// Modifiers:
+//   key:attr - attribute name for sorting (default: id)
+//   sort - sort ascending
+//   sort:desc - sort descending
+//   prepend - prepend elements without keys (default: append)
+//==========================================================
+(() => {
+    let api;
+    
+    htmx.registerExtension('upsert', {
+        init: (internalAPI) => {
+            api = internalAPI;
+        },
+        htmx_process_upsert: (templateElt, detail) => {
+            let {ctx, tasks} = detail;
+            let swapSpec = {style: 'upsert'};
+            let key = templateElt.getAttribute('key');
+            let sort = templateElt.getAttribute('sort');
+            let prepend = templateElt.hasAttribute('prepend');
+            if (key) swapSpec.key = key;
+            if (sort !== null) swapSpec.sort = sort || true;
+            if (prepend) swapSpec.prepend = true;
+            tasks.push({
+                type: 'partial',
+                fragment: templateElt.content.cloneNode(true),
+                target: api.attributeValue(templateElt, 'hx-target'),
+                swapSpec,
+                sourceElement: ctx.sourceElement
             });
+        },
+        handle_swap: (style, target, fragment, swapSpec) => {
+            if (style === 'upsert') {
+                let keyAttr = swapSpec.key || 'id';
+                let desc = swapSpec.sort === 'desc';
+                let firstChild = target.firstChild;
+                
+                let getKey = (el) => el.getAttribute(keyAttr) || el.id;
+                
+                let compare = (a, b) => {
+                    let result = a.localeCompare(b, undefined, {numeric: true});
+                    return desc ? -result : result;
+                };
+                
+                for (let newEl of Array.from(fragment.children)) {
+                    let id = newEl.id;
+                    if (id) {
+                        let existing = document.getElementById(id);
+                        if (existing) {
+                            existing.replaceWith(newEl);
+                            continue;
+                        }
+                    }
+                    
+                    let newKey = getKey(newEl);
+                    if (!newKey) {
+                        if (swapSpec.prepend) {
+                            target.insertBefore(newEl, firstChild);
+                        } else {
+                            target.appendChild(newEl);
+                        }
+                        continue;
+                    }
+                    
+                    let inserted = false;
+                    for (let child of target.children) {
+                        let childKey = getKey(child);
+                        if (childKey && compare(newKey, childKey) < 0) {
+                            target.insertBefore(newEl, child);
+                            inserted = true;
+                            break;
+                        }
+                    }
+                    
+                    if (!inserted) {
+                        target.appendChild(newEl);
+                    }
+                }
+                return true;
+            }
+            return false;
+        }
+    });
+})();
+//==========================================================
+// hx-alpine-compat.js
+//
+// Alpine.js compatibility extension for htmx
+// Initializes Alpine on fragments before swap
+// and preserves Alpine state during morph operations
+//==========================================================
+(() => {
+    let api;
+    let deferCount = 0;
+
+    function maybeFlush() {
+        if (deferCount > 0) deferCount--;
+        if (deferCount === 0 && window.Alpine?.flushAndStopDeferringMutations) {
+            window.Alpine.flushAndStopDeferringMutations();
+        }
+    }
+
+    htmx.registerExtension('alpine-compat', {
+        init: (internalAPI) => {
+            api = internalAPI;
+            
+            // Override isSoftMatch to handle Alpine reactive IDs
+            let originalIsSoftMatch = api.isSoftMatch;
+            api.isSoftMatch = function(oldNode, newNode) {
+                // If both have Alpine reactive ID bindings, ignore ID mismatch
+                if (oldNode._x_bindings?.id && newNode.matches?.('[\\:id], [x-bind\\:id]')) {
+                    return oldNode instanceof Element && oldNode.tagName === newNode.tagName;
+                }
+                return originalIsSoftMatch(oldNode, newNode);
+            };
+        },
+        
+        htmx_before_swap: (elt, detail) => {
+            if (!window.Alpine?.closestDataStack || !window.Alpine?.cloneNode || !window.Alpine?.deferMutations) {
+                return;
+            }
+            if (deferCount === 0) {
+                window.Alpine.deferMutations();
+            }
+            deferCount++;
+            
+            let {tasks} = detail;
+            for (let task of tasks) {
+                if (task.swapSpec.style === 'innerMorph' || task.swapSpec.style === 'outerMorph') {
+                    if (!task.fragment || !task.target) continue;
+                    
+                    let target = typeof task.target === 'string' 
+                        ? document.querySelector(task.target) 
+                        : task.target;
+                    if (!target) continue;
+                }
+            }
+        },
+        
+        htmx_before_morph_node: (elt, detail) => {
+            if (!window.Alpine?.closestDataStack || !window.Alpine?.cloneNode) {
+                return;
+            }
+            let {oldNode, newNode} = detail;
+            
+            let oldDataStack = window.Alpine.closestDataStack(oldNode);
+            newNode._x_dataStack = oldDataStack;
+            
+            // skip cloneNode for template children that will have errors as they can not have reactive content 
+            if (!oldNode.isConnected) return;
+            
+            window.Alpine.cloneNode(oldNode, newNode);
+            
+            // If both have _x_teleport, morph the teleport target
+            if (oldNode._x_teleport && newNode._x_teleport) {
+                let fragment = document.createDocumentFragment();
+                fragment.append(newNode._x_teleport);
+                api.morph(oldNode._x_teleport, fragment, false);
+            }
+        },
+
+        htmx_history_cache_before_save: (elt, detail) => {
+            if (!window.Alpine?.destroyTree) return;
+            detail.target.querySelectorAll('[x-data]').forEach(el => {
+                if (el._x_dataStack) {
+                    el.setAttribute('data-alpine-state', JSON.stringify(el._x_dataStack[0]));
+                }
+            });
+            window.Alpine.destroyTree(detail.target);
+        },
+
+        htmx_history_cache_after_restore: (elt, detail) => {
+            if (!window.Alpine) return;
+            document.querySelectorAll('[data-alpine-state]').forEach(el => {
+                let saved = JSON.parse(el.getAttribute('data-alpine-state'));
+                el.removeAttribute('data-alpine-state');
+                if (el._x_dataStack) {
+                    for (let key in saved) {
+                        try { el._x_dataStack[0][key] = saved[key]; } catch {}
+                    }
+                }
+            });
+        },
+
+        htmx_after_swap: (elt, detail) => {
+            detail.ctx._alpineFlushed = true;
+            maybeFlush();
+        },
+
+        htmx_finally_request: (elt, detail) => {
+            if (!detail.ctx._alpineFlushed) maybeFlush();
         }
     });
 })();

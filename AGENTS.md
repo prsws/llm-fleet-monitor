@@ -10,8 +10,8 @@ Big picture
 - Two components, pure Python standard library, NO build step, no pip installs:
   - Probe CLI: `llm-fleet-monitor.py` — reads a CSV of hosts, probes providers
     concurrently (Ollama over HTTP; Whisper/Piper over the Wyoming TCP
-    protocol; OpenAI-compatible runners, e.g. llama.cpp, over HTTP
-    `/v1/models`), normalizes results into a versioned JSON envelope, renders
+    protocol; llama-swap, rapid-mlx and other OpenAI-compatible runners over
+    HTTP), normalizes results into a versioned JSON envelope, renders
     text or JSON.
   - Web GUI: `gui.py` — stdlib `ThreadingHTTPServer`. A background thread
     re-runs the probe every REFRESH_SECONDS and caches the envelope; HTTP
@@ -21,32 +21,45 @@ Big picture
 Hard fences — read before editing anything
 - `gui.py` contains a block commented "COMMENTED OUT ON PURPOSE BY JOSE ...
   DO NOT MODIFY". Leave it byte-identical.
-- `htmax.js` is NOT project code. It is vendored third-party HTMX 4 (beta),
-  0BSD-licensed, served locally instead of from a CDN (deliberate — a pinned
-  SRI hash against a moving beta CDN artifact broke in-browser). Never edit,
-  reformat, or "modernize" it.
+- `htmax.js`, `hx-ptag.js` (htmx 4.0.2, 0BSD) and `pico.min.css` (Pico 2.1.1,
+  MIT) are NOT project code. They are unmodified upstream files, served locally
+  on purpose. Never edit or reformat them; to update, replace the whole file.
+- HTTP requests go through `_open()` in the probe, which refuses any path not in
+  `ALLOWED_PATHS`. A GET is not automatically safe: llama-swap's `GET /unload`
+  unloads models and `/upstream/...` can start one; rapid-mlx has mutating
+  routes too. Before adding a path, check in the server's source that it only
+  reads.
+- Never keep llama-swap's request headers, client addresses, captures or start
+  commands. `/status.json` has no login.
 - UI copy and layout choices that look unusual are deliberate José edits:
-  provider icons in the card header (no `[provider]` text tags in the GUI),
-  the "Up?" status wording with arrows, "Running (ps)" labels, the two-line
-  card header. Do not revert or normalize them.
+  provider icons (no `[provider]` text tags in the GUI), the status wording
+  with arrows, "Running models (ps)" labels, the emoji in the model tables, the
+  blinking SPILLED, the two-line card header. Do not revert or normalize them.
 - The ptag hash in `envelope_ptag()` deliberately EXCLUDES latency and
   expires_at and buckets ttl_seconds to the minute, so the DOM only repaints
-  on real change. Displayed latency going stale between swaps is by design.
-  Do not "fix" it by adding volatile fields back.
+  on real change. Do not "fix" it by adding volatile fields back. That is also
+  why the cards show no latency (it is in `/status.json` and the CLI), and why
+  the "Checked" line is polled on its own.
+- Nothing is stored on disk. History shown on the page is llama-swap's own.
 
 Key files and entrypoints
 - `llm-fleet-monitor.py`
   - `read_rows(csv_path)` — CSV validation. Required columns:
-    `sort,hostname,description,endpoint,ollama,whisper,piper,openai` (verify
-    the `required` list in code — it grows when providers are added).
-    Exactly one provider flag true per row; `sort` must be an integer;
-    invalid rows warn and skip; missing columns (including a CSV that
-    predates the `openai` column, schema v3+) are a startup error (exit 2).
+    `sort,hostname,description,endpoint,kind`. `kind` is one of `KINDS`.
+    Lists from before schema v5, with one true/false column per provider, must
+    keep working (`_FLAG_COLUMNS`); don't add new flag columns. `sort` must be
+    an integer; invalid rows warn and skip; missing columns are a startup error
+    (exit 2).
   - `build_record(row)` — maps provider → probe function. New providers plug
     in here plus a `probe_{provider}` helper returning the same tuple shape.
   - `probe_ollama` — GET `/api/version`, then `/api/ps` and `/api/tags`.
   - `probe_wyoming` — TCP `describe`→`info` handshake (see
     `wyoming_describe`, `extract_whisper_info`, `extract_piper_info`).
+  - `probe_llamaswap` — `/v1/models` decides reachability; everything else is
+    optional and degrades to null. Its activity database has one connection that
+    live requests share, so history is re-read only when a new request arrived
+    (`previous`). Keep it that way.
+  - `probe_rapidmlx` — `/v1/models`, `/health`, `/v1/status`.
   - `run_probe(rows, ...)` — ThreadPoolExecutor sweep; emits the envelope.
     `schema_version` is set here — read the current value from the code, and
     if you change the envelope shape, bump it and update docs + tests.
@@ -60,16 +73,21 @@ Key files and entrypoints
     `--fail-on-unreachable`; 2 = the tool itself couldn't run. Preserve this.
 
 - `gui.py`
-  - `python3 gui.py [--csv PATH] [--port N] [--fixture]` — binds
-    127.0.0.1:8766 by default. `--fixture` serves `sample.json` instead of
+  - `python3 gui.py [--csv PATH] [--host ADDR] [--port N] [--title TEXT]
+    [--fixture]` — binds 127.0.0.1:8766 by default. `--fixture` serves `sample.json` instead of
     probing (use it to exercise the server with no live hosts).
-  - Routes: `/` (page), `/fragment/hosts` (polled cards fragment),
-    `/status.json` (raw envelope), static: `/htmax.js`, `/style.css`,
-    `/images/*`.
+  - Routes: `/` (page), `/fragment/hosts` (polled cards fragment, 304 when
+    unchanged), `/fragment/checked`, `/status.json` (raw envelope), static:
+    `STATIC_FILES` and `/images/*`.
   - Rendering: server-side HTML strings; every dynamic value goes through
-    `html_escape()`. Accordions carry stable ids (`ld-{slug}`, `dl-{slug}`)
-    and the Downloaded accordion is `hx-preserve`d so open state and content
-    survive swaps — stable ids are load-bearing, keep them.
+    `html_escape()`. One card per machine (rows sharing an address), one
+    `_*_body` function per provider. Accordions carry stable ids (`ld-`, `dl-`,
+    `oa-`, `rm-`, `ls-`, `hr-` + slug) — load-bearing, keep them. They stay open
+    across swaps because `open` is in htmx's `morphIgnore` (set in the page
+    head). Don't use `hx-preserve` for this: it freezes the content as well.
+  - `render_cards()` returns the page tag with the HTML. The tag covers the
+    envelope, warnings, sweep errors and every relative time shown (`Clock`).
+    `hx-ptag.js` sends it back, and the server answers 304 if it still matches.
   - `import_probe_module(path)` loads the probe by file path (the filename
     has hyphens, so normal `import` cannot work — importlib only).
 
@@ -92,7 +110,8 @@ Conventions
   rows/lines for null fields rather than printing placeholders.
 - Human-readable sizes/TTLs via the existing `human_size` / `human_ttl`
   helpers (note: the CLI and GUI ttl formats intentionally differ slightly).
-- Pico.css variables only in `style.css` — no hardcoded colors/px spacing.
+- Pico.css variables in `style.css`; the only fixed colors are the few declared
+  at its top. Check light and dark.
 - Docs live in `README.md` (public contract: CSV format, flags, exit codes,
   JSON schema) and `INSTALLATION.md` (LXC deployment). If your change alters
   behavior they describe, update them in the same change — doc drift is the
@@ -100,6 +119,6 @@ Conventions
 
 References
 - CSV rules and flags: `llm-fleet-monitor.py` (read_rows, main), `README.md`
-- Provider probes: `llm-fleet-monitor.py` (probe_ollama, probe_wyoming)
-- GUI swap/ptag behavior: `gui.py` (envelope_ptag, render_cards_fragment)
+- Provider probes: `llm-fleet-monitor.py` (`probe_*`)
+- GUI swap/ptag behavior: `gui.py` (envelope_ptag, render_cards)
 - Tests: `tests/test_llm_fleet_monitor.py`, `tests/test_gui.py`

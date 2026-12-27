@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-LLM Fleet Monitor — phase 1 (readable text output)
+LLM Fleet Monitor — the probe
 
 Spec summary:
- - Reads a CSV of endpoints (one endpoint per row), validates exactly one provider flag.
- - Probes Ollama (HTTP) or Wyoming Whisper/Piper (TCP) concurrently with per-endpoint timeout.
- - Builds JSON-shaped records (future-friendly), renders text now; optional --json output.
+ - Reads a CSV of endpoints (one endpoint per row); the `kind` column says how to probe each.
+ - Probes Ollama, OpenAI-compatible, rapid-mlx and llama-swap (HTTP) or Wyoming
+   Whisper/Piper (TCP) concurrently with a per-endpoint timeout.
+ - Builds JSON-shaped records; renders text, or JSON with --json.
  - Classifies errors; one bad host never aborts the sweep.
 
 Stdlib-only implementation (urllib, socket, csv, concurrent.futures, argparse, datetime, json).
@@ -15,16 +16,17 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import json
 import socket
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple, Set
 from urllib.error import URLError, HTTPError
-from urllib.parse import urlunparse
+from urllib.parse import urlencode, urlunparse
 from urllib.request import Request, urlopen
 
 
@@ -75,6 +77,14 @@ def human_ttl(ttl_seconds: Any) -> str:
     return f"{s}s"
 
 
+# The OS says there is no path to the machine: usually it is switched off.
+_NO_ROUTE_ERRNOS = {errno.EHOSTUNREACH, errno.ENETUNREACH, getattr(errno, "EHOSTDOWN", errno.EHOSTUNREACH)}
+
+
+def _is_no_route(exc: Any) -> bool:
+    return isinstance(exc, OSError) and exc.errno in _NO_ROUTE_ERRNOS
+
+
 def classify_error(exc: BaseException) -> Tuple[str, str]:
     # kind, detail
     if isinstance(exc, socket.timeout):
@@ -100,6 +110,8 @@ def classify_error(exc: BaseException) -> Tuple[str, str]:
             return "refused", str(exc)
         if isinstance(reason, socket.gaierror):
             return "dns", str(exc)
+        if _is_no_route(reason):
+            return "no-route", str(exc)
         return "other", str(exc)
     if isinstance(exc, json.JSONDecodeError):
         return "protocol", str(exc)
@@ -114,6 +126,8 @@ def classify_error(exc: BaseException) -> Tuple[str, str]:
         # home for that case now — probe_wyoming no longer re-classifies
         # it locally.
         return "protocol", str(exc)
+    if _is_no_route(exc):
+        return "no-route", str(exc)
     return "other", str(exc)
 
 
@@ -127,19 +141,38 @@ def parse_host_port(endpoint: str) -> Tuple[str, int]:
 # ------------------------- Probes -------------------------
 
 
-def http_get_json(host: str, port: int, path: str, timeout: float) -> Dict[str, Any]:
-    url = urlunparse(("http", f"{host}:{port}", path, "", "", ""))
-    req = Request(url, headers={"Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
-        data = resp.read()
-    return json.loads(data.decode("utf-8"))
+# Every HTTP path this tool may request. A GET is NOT automatically safe:
+#   llama-swap:  GET /unload unloads models, and anything under /upstream/ can
+#                start a model (evicting the one that was loaded).
+#   rapid-mlx:   /v1/cache/clear, /v1/cache/import and /v1/requests/{id}/cancel
+#                change server state.
+# So requests go through _open(), which refuses any path not listed here.
+# Before adding one, check in the server's source that it only reads.
+ALLOWED_PATHS = frozenset({
+    "/api/version", "/api/ps", "/api/tags",             # Ollama (+ llama-swap version)
+    "/v1/models",                                       # every OpenAI-compatible server
+    "/health", "/v1/status",                            # rapid-mlx
+    "/running", "/metrics", "/api/events", "/api/metrics/activity",  # llama-swap
+})
+
+
+def _open(host: str, port: int, path: str, timeout: float, *,
+          query: Optional[Dict[str, Any]] = None, accept: str = "application/json"):
+    """The only place an HTTP request is made. GET, allow-listed paths only."""
+    if path not in ALLOWED_PATHS:
+        raise ValueError(f"path not allowed: {path}")
+    url = urlunparse(("http", f"{host}:{port}", path, "", urlencode(query or {}), ""))
+    return urlopen(Request(url, headers={"Accept": accept}), timeout=timeout)
+
+
+def http_get_json(host: str, port: int, path: str, timeout: float, query: Optional[Dict[str, Any]] = None) -> Any:
+    with _open(host, port, path, timeout, query=query) as resp:
+        return json.loads(resp.read().decode("utf-8"))
 
 
 def http_get_json_with_headers(host: str, port: int, path: str, timeout: float) -> Tuple[Dict[str, Any], Optional[str]]:
     """Get JSON and return (data, Server header value or None)"""
-    url = urlunparse(("http", f"{host}:{port}", path, "", "", ""))
-    req = Request(url, headers={"Accept": "application/json"})
-    with urlopen(req, timeout=timeout) as resp:
+    with _open(host, port, path, timeout) as resp:
         data = resp.read()
         server = resp.headers.get("Server")
     return json.loads(data.decode("utf-8")), server
@@ -361,28 +394,16 @@ def probe_openai(host: str, port: int, timeout: float) -> Tuple[bool, Optional[i
         return False, None, None, {"kind": kind, "detail": detail}
 
 
-# Prometheus family-name fragments worth diffing. Permissive on purpose: the
-# build may rename families, and an unmatched counter still shows up in
-# `families` so it is diagnosable without another round trip.
-_COUNTER_HINTS = ("request", "prompt_token", "generation_token", "completion_token")
-# Histogram families we summarise as mean = _sum / _count.
-_HISTOGRAM_HINTS = ("latency", "duration", "ttft", "time_to_first_token")
-
-
 def http_get_text(host: str, port: int, path: str, timeout: float) -> Tuple[str, int]:
-    url = urlunparse(("http", f"{host}:{port}", path, "", "", ""))
-    req = Request(url, headers={"Accept": "text/plain"})
-    with urlopen(req, timeout=timeout) as resp:
+    with _open(host, port, path, timeout, accept="text/plain") as resp:
         return resp.read().decode("utf-8", errors="replace"), resp.status
 
 
 def parse_prometheus(body: str) -> Dict[str, float]:
     """Prometheus text exposition -> {family_name: summed_value}.
 
-    Labels are dropped and values summed per family. We want one number per
-    family to diff across polls, not a label cube. Histogram `_sum` / `_count`
-    survive as their own families, which is what summarise_histograms needs.
-    Malformed lines are skipped.
+    Labels are dropped and values summed per family: we want one number per
+    family, not a label cube. Malformed lines are skipped.
     """
     out: Dict[str, float] = {}
     for line in body.splitlines():
@@ -408,26 +429,6 @@ def parse_prometheus(body: str) -> Dict[str, float]:
     return out
 
 
-def summarise_histograms(families: Dict[str, float]) -> Dict[str, float]:
-    """Mean = _sum / _count for each histogram family.
-
-    Not a percentile. Bucket interpolation across a 10 s poll would be noise;
-    the lifetime mean is a stable, honest number, and diffing successive
-    (_sum, _count) pairs in gui.py yields the per-interval mean.
-    """
-    means: Dict[str, float] = {}
-    for name, total in families.items():
-        if not name.endswith("_sum"):
-            continue
-        base = name[:-4]
-        if not any(h in base.lower() for h in _HISTOGRAM_HINTS):
-            continue
-        count = families.get(base + "_count", 0.0)
-        if count > 0:
-            means[base] = total / count
-    return means
-
-
 def _try_get_text(host: str, port: int, path: str, timeout: float):
     """GET returning (body, None) or (None, error_string). Never raises."""
     try:
@@ -450,13 +451,24 @@ def _try_get_json(host: str, port: int, path: str, timeout: float):
         return None, f"bad json: {e}"
 
 
-# READ-ONLY routes only. rapid-mlx also exposes /v1/cache/clear,
-# /v1/cache/import and /v1/requests/{id}/cancel -- these MUTATE server state.
-# Never add them to a probe, health check, or dashboard poll.
-_RO_STATUS = "/v1/status"
-_RO_MODELS = "/v1/models"
-_RO_HEALTH = "/health"      # confirmed present; /v1/health is NOT (404)
-_RO_METRICS = "/metrics"
+def _model_key(model_id: str) -> str:
+    """Name used to spot one rapid-mlx model listed under two IDs.
+
+    rapid-mlx lists its main model by repo name and by short name, e.g.
+    "mlx-community/Qwen3.5-4B-MLX-4bit" and "qwen3.5-4b-4bit".
+    """
+    return model_id.rsplit("/", 1)[-1].lower().replace("-mlx", "")
+
+
+def _rapidmlx_health(body: Optional[str]) -> Optional[str]:
+    """The `status` word from /health ("healthy"), or short plain text as is."""
+    if not body:
+        return None
+    try:
+        obj = json.loads(body)
+    except ValueError:
+        return _norm(body.strip()[:40])
+    return _norm(obj.get("status")) if isinstance(obj, dict) else None
 
 
 def probe_rapidmlx(
@@ -469,9 +481,9 @@ def probe_rapidmlx(
 
     /v1/status carries `total_requests_processed`, a monotonic counter. That is
     the LATCH: a 3 s inference beginning and ending between two 10 s polls still
-    increments it. rapid-mlx keeps models resident forever, so it has no
-    keep-alive TTL and no loaded/unloaded transition -- this counter is the only
-    way a poller can see the server do work.
+    increments it. A rapid-mlx process serves one main model for its whole life,
+    with no loaded/unloaded transition -- this counter is the only way a poller
+    can see the server do work.
 
     It also reports metal.active/peak_memory_gb, which is authoritative. Do not
     infer rapid-mlx's footprint from a process RSS column: on macOS, per-process
@@ -479,33 +491,42 @@ def probe_rapidmlx(
     """
     start = time.perf_counter()
     try:
-        data, server = http_get_json_with_headers(host, port, _RO_MODELS, timeout)
+        data, server = http_get_json_with_headers(host, port, "/v1/models", timeout)
         latency_ms = int((time.perf_counter() - start) * 1000)
     except Exception as e:
         kind, detail = classify_error(e)
         return False, None, None, {"kind": kind, "detail": detail}
 
     models: List[Dict[str, Any]] = []
+    by_key: Dict[str, Dict[str, Any]] = {}
     for entry in data.get("data", []) or []:
         model_id = entry.get("id")
         if not model_id:
             continue
-        models.append({
+        known = by_key.get(_model_key(model_id))
+        if known:
+            known["aliases"].append(model_id)
+            continue
+        model = {
             "id": model_id,
+            "aliases": [],
             "owned_by": _norm(entry.get("owned_by")),
+            "context_length": _norm(entry.get("context_window")),
+            "is_embedding": bool(entry.get("embedding_dimensions")),
             "tool_call_parser": _norm(entry.get("tool_call_parser")),
             "reasoning_parser": _norm(entry.get("reasoning_parser")),
             "is_hybrid": bool(entry.get("is_hybrid")),
             "is_moe": bool(entry.get("is_moe")),
-            "supports_spec_decode": bool(entry.get("supports_spec_decode")),
-        })
+            # Renamed upstream; older builds still send supports_spec_decode.
+            "supports_spec_decode": bool(entry.get("supports_spec_decode") or entry.get("speculative_decoding")),
+        }
+        by_key[_model_key(model_id)] = model
+        models.append(model)
 
-    health = None
-    hbody, _ = _try_get_text(host, port, _RO_HEALTH, timeout)
-    if hbody is not None:
-        health = hbody.strip()[:120]
+    hbody, _ = _try_get_text(host, port, "/health", timeout)
+    health = _rapidmlx_health(hbody)
 
-    status_obj, status_err = _try_get_json(host, port, _RO_STATUS, timeout)
+    status_obj, status_err = _try_get_json(host, port, "/v1/status", timeout)
     activity: Optional[Dict[str, Any]] = None
     if status_obj:
         cache = status_obj.get("cache") or {}
@@ -539,9 +560,6 @@ def probe_rapidmlx(
 
     result = {
         "server": server,
-        # Resident for the life of the process. No TTL, no eviction, no VRAM
-        # spill (unified memory). Residency is a server property, not per-model.
-        "residency": "resident (no eviction)",
         "health": health,
         "models": models,
         "model_count": len(models),
@@ -549,6 +567,261 @@ def probe_rapidmlx(
         "activity_unavailable": status_err if activity is None else None,
     }
     return True, latency_ms, result, None
+
+
+# llama-swap process states that mean "in memory, or on its way in or out".
+# Order matters: during a swap, the incoming model is the one to show.
+_ACTIVE_STATES = ("starting", "ready", "stopping")
+_ACTIVITY_PAGE = 999        # the most llama-swap serves per page
+_ACTIVITY_MAX_PAGES = 5
+_SPEED_SAMPLE = 20          # requests per model behind the median tokens/s
+
+
+def _llamaswap_snapshot(host: str, port: int, timeout: float) -> Tuple[Dict[str, Dict[str, Any]], Optional[int]]:
+    """Model states and the in-flight request count, from /api/events.
+
+    That route is an event stream which opens with a full snapshot. Read the
+    snapshot and hang up. In-flight entries carry request headers and client
+    addresses; only their number is kept.
+    """
+    states: Optional[Dict[str, Dict[str, Any]]] = None
+    in_flight: Optional[int] = None
+    deadline = time.monotonic() + timeout
+    with _open(host, port, "/api/events", timeout, accept="text/event-stream") as resp:
+        while (states is None or in_flight is None) and time.monotonic() < deadline:
+            raw = resp.readline()
+            if not raw:
+                break
+            if not raw.startswith(b"data:"):
+                continue
+            event = json.loads(raw[5:].decode("utf-8"))
+            kind = event.get("type")
+            if kind not in ("modelStatus", "inflight"):
+                continue
+            payload = json.loads(event.get("data") or "null")
+            if kind == "modelStatus":
+                states = {m["id"]: m for m in payload or [] if m.get("id")}
+            else:
+                in_flight = len((payload or {}).get("requests") or [])
+    if states is None:
+        raise ConnectionError("event stream closed before the model snapshot")
+    return states, in_flight
+
+
+def _parse_time(value: Any) -> Optional[datetime]:
+    try:
+        t = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else None
+
+
+def _model_usage(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """{last_used, tokens_per_second} from one model's rows, newest first."""
+    speeds = sorted(
+        r["tokens"]["tokens_per_second"] for r in rows[:_SPEED_SAMPLE]
+        if (r.get("tokens") or {}).get("tokens_per_second", -1) > 0     # -1 = not reported
+    )
+    return {
+        "last_used": rows[0].get("timestamp") if rows else None,
+        "tokens_per_second": round(speeds[len(speeds) // 2], 1) if speeds else None,
+    }
+
+
+def _llamaswap_activity(host: str, port: int, timeout: float, loaded: List[str],
+                        now: datetime, previous: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Requests per clock hour over the last 24, plus usage per loaded model.
+
+    llama-swap keeps this log itself. Its database has a single connection that
+    live requests share, so reads are kept rare: one row per sweep to learn the
+    newest ID, and the full window only when that ID moved. `previous` is this
+    function's last result for the same endpoint.
+    """
+    def rows_for(**query: Any) -> Dict[str, Any]:
+        return http_get_json(host, port, "/api/metrics/activity", timeout, query=query)
+
+    first_hour = now.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0) - timedelta(hours=23)
+    newest = rows_for(limit=1).get("data") or []
+    last_id = newest[0].get("id") if newest else None
+
+    by_model: Dict[str, Any] = {}
+    if previous and previous.get("last_id") == last_id:
+        by_model = dict(previous.get("by_model") or {})
+        hours = {h["start"]: h for h in previous.get("hours") or []}
+        truncated = bool(previous.get("truncated"))
+    else:
+        rows: Dict[int, Dict[str, Any]] = {}
+        page, pages = 1, 1
+        while page <= min(pages, _ACTIVITY_MAX_PAGES):
+            got = rows_for(limit=_ACTIVITY_PAGE, page=page, start=first_hour.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            for r in got.get("data") or []:
+                rows[r["id"]] = r       # keyed: pages shift if a request lands meanwhile
+            pages = got.get("total_pages") or 0
+            page += 1
+        truncated = pages > _ACTIVITY_MAX_PAGES
+        hours = {}
+        grouped: Dict[str, List[Dict[str, Any]]] = {}
+        for _id, r in sorted(rows.items(), reverse=True):
+            grouped.setdefault(r.get("model") or "?", []).append(r)
+            t = _parse_time(r.get("timestamp"))
+            if t is None:
+                continue
+            start = t.astimezone(timezone.utc).replace(minute=0, second=0, microsecond=0).isoformat()
+            bucket = hours.setdefault(start, {"start": start, "requests": 0, "errors": 0})
+            bucket["requests"] += 1
+            if (r.get("resp_status_code") or 0) >= 400 or r.get("error_msg"):
+                bucket["errors"] += 1
+        by_model = {name: _model_usage(rs) for name, rs in grouped.items()}
+
+    # A loaded model may have gone unused for more than a day.
+    for name in loaded:
+        if name not in by_model:
+            by_model[name] = _model_usage(rows_for(limit=_SPEED_SAMPLE, model=name).get("data") or [])
+
+    window = [(first_hour + timedelta(hours=i)).isoformat() for i in range(24)]
+    return {
+        "last_id": last_id,
+        "hours": [hours.get(h) or {"start": h, "requests": 0, "errors": 0} for h in window],
+        "truncated": truncated,
+        "by_model": by_model,
+    }
+
+
+def probe_llamaswap(
+    host: str, port: int, timeout: float, previous: Optional[Dict[str, Any]] = None
+) -> Tuple[bool, Optional[int], Optional[Dict[str, Any]], Optional[Dict[str, str]]]:
+    """Probe a llama-swap proxy: which model fills each slot, and is it working.
+
+    Only /v1/models decides reachability. Everything else is extra detail and
+    degrades to null, so an older or newer llama-swap still gets a card.
+    `previous` is the last `llamaswap` block for this endpoint, if any.
+    """
+    start = time.perf_counter()
+    try:
+        data = http_get_json(host, port, "/v1/models", timeout)
+        latency_ms = int((time.perf_counter() - start) * 1000)
+        entries = [e for e in (data.get("data") or []) if e.get("id")]
+    except Exception as e:
+        kind, detail = classify_error(e)
+        return False, None, None, {"kind": kind, "detail": detail}
+
+    states: Dict[str, Dict[str, Any]] = {}
+    in_flight: Optional[int] = None
+    try:
+        states, in_flight = _llamaswap_snapshot(host, port, timeout)
+    except Exception:
+        try:
+            running = http_get_json(host, port, "/running", timeout)
+            states = {m["model"]: {"state": m.get("state")} for m in running.get("running") or []}
+        except Exception:
+            # Last resort: the coarse loaded/unloaded flag in the model list.
+            states = {e["id"]: {"state": "ready"} for e in entries
+                      if (e.get("status") or {}).get("value") == "loaded"}
+
+    models: List[Dict[str, Any]] = []
+    slots: List[Dict[str, Any]] = []
+    for e in entries:
+        meta = ((e.get("meta") or {}).get("llamaswap")) or {}
+        if meta.get("type") == "selector":
+            slots.append({
+                "id": e["id"],
+                "name": _norm(e.get("name")),
+                "strategy": _norm(meta.get("strategy")),
+                "targets": list(meta.get("targets") or []),
+            })
+            continue
+        st = states.get(e["id"]) or {}
+        models.append({
+            "id": e["id"],
+            "name": _norm(e.get("name")),
+            "context_length": _norm(e.get("context_length")),
+            "state": st.get("state") or "stopped",
+            "ready_since": _norm(st.get("readySince")),
+            "loading_progress": st.get("loadingProgress"),
+        })
+
+    state_of = {m["id"]: m["state"] for m in models}
+    for slot in slots:
+        slot["model"] = next(
+            (t for want in _ACTIVE_STATES for t in slot["targets"] if state_of.get(t) == want), None)
+        slot["replacing"] = next(
+            (t for t in slot["targets"] if state_of.get(t) == "stopping" and t != slot["model"]), None)
+
+    version = memory = activity = None
+    try:
+        version = _norm(http_get_json(host, port, "/api/version", timeout).get("version"))
+    except Exception:
+        pass
+    body, _ = _try_get_text(host, port, "/metrics", timeout)
+    if body:
+        families = parse_prometheus(body)
+        used, total = families.get("llamaswap_memory_used_bytes"), families.get("llamaswap_memory_total_bytes")
+        if used is not None and total:
+            memory = {"used_bytes": int(used), "total_bytes": int(total)}
+    try:
+        activity = _llamaswap_activity(
+            host, port, timeout, [m["id"] for m in models if m["state"] in _ACTIVE_STATES],
+            datetime.now(timezone.utc), (previous or {}).get("activity"))
+    except Exception:
+        pass
+
+    return True, latency_ms, {
+        "version": version,
+        "slots": slots,
+        "models": models,
+        "in_flight": in_flight,
+        "memory": memory,
+        "activity": activity,
+    }, None
+
+
+def render_llamaswap(rec: Dict[str, Any], verbose: bool) -> List[str]:
+    d = rec.get("llamaswap") or {}
+    models = {m["id"]: m for m in d.get("models") or []}
+    usage = (d.get("activity") or {}).get("by_model") or {}
+    lines: List[str] = []
+    if d.get("version"):
+        lines.append(f"  version    {d['version']}")
+
+    def describe(model_id: str) -> str:
+        m = models.get(model_id) or {}
+        tps = (usage.get(model_id) or {}).get("tokens_per_second")
+        return f"{model_id}  {m.get('state', '?')}" + (f"  {tps:.0f} tok/s" if tps else "")
+
+    slots = d.get("slots") or []
+    for i, slot in enumerate(slots):
+        label = "  slots      " if i == 0 else "             "
+        text = describe(slot["model"]) if slot.get("model") else "empty"
+        if slot.get("replacing"):
+            text += f"  (replacing {slot['replacing']})"
+        lines.append(f"{label}{slot['id']:10s} {text}")
+    in_slots = {t for s in slots for t in s.get("targets") or []}
+    extra = [m["id"] for m in models.values() if m["state"] in _ACTIVE_STATES and m["id"] not in in_slots]
+    for i, model_id in enumerate(extra):
+        lines.append(("  also up    " if i == 0 else "             ") + describe(model_id))
+    if not slots and not extra:
+        lines.append("  loaded     none")
+    if d.get("in_flight") is not None:
+        lines.append(f"  in flight  {d['in_flight']} request(s)")
+    if d.get("activity"):
+        hours = d["activity"].get("hours") or []
+        more = "at least " if d["activity"].get("truncated") else ""
+        lines.append(f"  requests   {more}{sum(h['requests'] for h in hours)} in the last 24 h, "
+                     f"{sum(h['errors'] for h in hours)} failed")
+    mem = d.get("memory")
+    if mem:
+        gib = 1024 ** 3
+        lines.append(f"  memory     {mem['used_bytes'] / gib:.0f} of {mem['total_bytes'] / gib:.0f} GB used on the machine")
+    lines.append(f"  models     {len(models)} configured")
+    if verbose:
+        for m in models.values():
+            ctx = f"  {m['context_length']:,} context" if m.get("context_length") else ""
+            lines.append(f"    {m['id']}  {m['state']}{ctx}")
+    return lines
+
+
+# rapid-mlx prompt cache: share of its memory budget worth pointing out.
+CACHE_NEARLY_FULL = 0.85
 
 
 def _pct(v):
@@ -560,7 +833,8 @@ def render_rapidmlx(rec: Dict[str, Any], verbose: bool) -> List[str]:
     lines: List[str] = []
     if d.get("server"):
         lines.append(f"  server     {d['server']}")
-    lines.append(f"  residency  {d.get('residency', 'unknown')}")
+    if d.get("health"):
+        lines.append(f"  health     {d['health']}")
 
     models = d.get("models") or []
     lines.append(f"  serving    {len(models)} model(s)")
@@ -609,14 +883,10 @@ def render_rapidmlx(rec: Dict[str, Any], verbose: bool) -> List[str]:
                 f"  entries {c.get('entry_count')}  evictions {c.get('evictions')}")
         lines.append(line)
         util = c.get("memory_utilization")
-        ev, ent = c.get("evictions"), c.get("entry_count")
-        warn = []
-        if isinstance(util, float) and util > 0.85:
-            warn.append(f"mem {_pct(util)} full")
-        if isinstance(ev, int) and isinstance(ent, int) and ev > ent:
-            warn.append("evicting more than it holds")
-        if warn:
-            lines.append(f"             THRASHING — {'; '.join(warn)}")
+        # Evictions are a lifetime total, so they say nothing about right now;
+        # how full the cache is does.
+        if isinstance(util, float):
+            lines.append(f"             {_pct(util)} full{' — NEARLY FULL' if util > CACHE_NEARLY_FULL else ''}")
         ts = c.get("tokens_saved")
         if isinstance(ts, int):
             lines.append(f"             tokens saved {ts:,}")
@@ -639,7 +909,36 @@ class Row:
     hostname: str
     description: str
     endpoint: str
-    provider: str  # "ollama" | "whisper" | "piper" | "openai" | "rapidmlx"
+    provider: str  # one of KINDS
+
+
+# Values of the `kind` column. Hyphens, underscores and case don't matter, so
+# "llama-swap" and "rapid-mlx" work too.
+KINDS = ("ollama", "openai", "rapidmlx", "llamaswap", "whisper", "piper")
+
+# Before schema v5 the kind was spelled as one true/false column per provider.
+# Such lists still work. `rapidmlx` came last, so it may be absent.
+_FLAG_COLUMNS = ("ollama", "whisper", "piper", "openai", "rapidmlx")
+_FLAG_COLUMNS_REQUIRED = ("ollama", "whisper", "piper", "openai")
+
+
+def normalize_kind(value: Any) -> str:
+    return str(value or "").strip().lower().replace("-", "").replace("_", "")
+
+
+def _row_provider(r: Dict[str, Any]) -> str:
+    """The provider for one CSV row, or ValueError saying what is wrong."""
+    kind = normalize_kind(r.get("kind"))
+    if kind:
+        if kind not in KINDS:
+            raise ValueError(f"unknown kind '{r.get('kind')}'; use one of {', '.join(KINDS)}")
+        return kind
+    true_flags = [k for k in _FLAG_COLUMNS if parse_bool(r.get(k))]
+    if len(true_flags) == 1:
+        return true_flags[0]
+    if "kind" in r and not true_flags:
+        raise ValueError(f"no kind given; use one of {', '.join(KINDS)}")
+    raise ValueError(f"expected exactly one provider flag true; got {true_flags or 'none'}")
 
 
 def read_rows(csv_path: str) -> Tuple[List[Row], List[str]]:
@@ -648,8 +947,13 @@ def read_rows(csv_path: str) -> Tuple[List[Row], List[str]]:
     try:
         with open(csv_path, newline='', encoding='utf-8') as f:
             rdr = csv.DictReader(f)
-            required = ["sort", "hostname", "description", "endpoint", "ollama", "whisper", "piper", "openai", "rapidmlx"]
-            missing = [c for c in required if c not in (rdr.fieldnames or [])]
+            columns = rdr.fieldnames or []
+            required = ["sort", "hostname", "description", "endpoint"]
+            if "kind" not in columns:
+                # An old-style list needs its flag columns; anything else needs `kind`.
+                old_style = any(c in columns for c in _FLAG_COLUMNS)
+                required += _FLAG_COLUMNS_REQUIRED if old_style else ["kind"]
+            missing = [c for c in required if c not in columns]
             if missing:
                 raise ValueError(f"CSV missing required column(s): {', '.join(missing)}")
             for i, r in enumerate(rdr, start=2):  # 1-based with header, so first row is line 2
@@ -670,19 +974,11 @@ def read_rows(csv_path: str) -> Tuple[List[Row], List[str]]:
                     if not hostname or not endpoint:
                         warnings.append(f"line {i}: missing hostname or endpoint — skipping")
                         continue
-                    flags = {
-                        "ollama": parse_bool(r.get("ollama")),
-                        "whisper": parse_bool(r.get("whisper")),
-                        "piper": parse_bool(r.get("piper")),
-                        "openai": parse_bool(r.get("openai")),
-                        "rapidmlx": parse_bool(r.get("rapidmlx")),
-                    }
-                    true_flags = [k for k, v in flags.items() if v]
-                    if len(true_flags) != 1:
-                        warnings.append(
-                            f"line {i} ({hostname}): expected exactly one provider flag true; got {true_flags or 'none'} — skipping")
+                    try:
+                        provider = _row_provider(r)
+                    except ValueError as e:
+                        warnings.append(f"line {i} ({hostname}): {e} — skipping")
                         continue
-                    provider = true_flags[0]
                     # Validate endpoint format early
                     try:
                         parse_host_port(endpoint)
@@ -699,7 +995,7 @@ def read_rows(csv_path: str) -> Tuple[List[Row], List[str]]:
     return rows, warnings
 
 
-def build_record(row: Row, timeout: float) -> Dict[str, Any]:
+def build_record(row: Row, timeout: float, previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     host, port = parse_host_port(row.endpoint)
     base: Dict[str, Any] = {
         "sort": row.sort,
@@ -715,6 +1011,7 @@ def build_record(row: Row, timeout: float) -> Dict[str, Any]:
         "piper": None,
         "openai": None,
         "rapidmlx": None,
+        "llamaswap": None,
     }
     if row.provider == "ollama":
         ok, latency, data, err = probe_ollama(host, port, timeout)
@@ -740,16 +1037,29 @@ def build_record(row: Row, timeout: float) -> Dict[str, Any]:
         base["latency_ms"] = latency
         base["error"] = err
         base["rapidmlx"] = data if ok else None
+    elif row.provider == "llamaswap":
+        ok, latency, data, err = probe_llamaswap(host, port, timeout, (previous or {}).get("llamaswap"))
+        base["reachable"] = ok
+        base["latency_ms"] = latency
+        base["error"] = err
+        base["llamaswap"] = data if ok else None
     else:
         base["error"] = {"kind": "other", "detail": f"unknown provider {row.provider}"}
     return base
 
 
-def run_probe(rows: List[Row], timeout: float, max_workers: int = 16) -> Dict[str, Any]:
+def run_probe(rows: List[Row], timeout: float, max_workers: int = 16,
+              previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     probed_at = iso_now_seconds()
+    before = {(r.get("endpoint"), r.get("provider")): r for r in (previous or {}).get("results") or []}
+
+    def args_for(row: Row) -> Tuple[Any, ...]:
+        prev_rec = before.get((row.endpoint, row.provider))
+        return (row, timeout, prev_rec) if prev_rec else (row, timeout)
+
     results: List[Dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=max_workers) as ex:
-        fut_map = {ex.submit(build_record, r, timeout): r for r in rows}
+        fut_map = {ex.submit(build_record, *args_for(r)): r for r in rows}
         for fut in as_completed(fut_map):
             try:
                 rec = fut.result()
@@ -771,6 +1081,7 @@ def run_probe(rows: List[Row], timeout: float, max_workers: int = 16) -> Dict[st
                     "piper": None,
                     "openai": None,
                     "rapidmlx": None,
+                    "llamaswap": None,
                 }
             results.append(rec)
     # Sort results deterministically by (sort, endpoint). endpoint, not
@@ -779,21 +1090,28 @@ def run_probe(rows: List[Row], timeout: float, max_workers: int = 16) -> Dict[st
     # expected to repeat across rows for the same physical box.
     results.sort(key=lambda rec: (rec.get("sort", 0), rec.get("endpoint") or ""))
     # Phase 2A: add stable top-level schema version for machine-consumable output
-    return {"schema_version": 4, "probed_at": probed_at, "results": results}
+    return {"schema_version": 5, "probed_at": probed_at, "results": results}
 
 
 # ------------------------- Importable API -------------------------
 
 
-def probe_fleet(csv_path: str, *, timeout: float = 3.0, max_workers: int = 16) -> Dict[str, Any]:
+def probe_fleet(csv_path: str, *, timeout: float = 3.0, max_workers: int = 16,
+                previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     Import-safe function that reads the CSV at csv_path and returns the envelope dict.
 
     This is the single entry-point used by external importers (e.g. a GUI) and by the CLI
     to build the JSON envelope. Importing this module must have no side effects.
+
+    `previous` is the envelope from the last sweep, if the caller has one. It is
+    only used to skip re-reading llama-swap history that has not changed.
     """
-    rows, _warns = read_rows(csv_path)
-    return run_probe(rows, timeout=timeout, max_workers=max_workers)
+    rows, warns = read_rows(csv_path)
+    extra = {"previous": previous} if previous else {}
+    env = run_probe(rows, timeout=timeout, max_workers=max_workers, **extra)
+    env["warnings"] = warns
+    return env
 
 
 # ------------------------- Rendering -------------------------
@@ -818,6 +1136,7 @@ def render_text(envelope: Dict[str, Any], *, verbose: bool = False) -> str:
             "piper": "piper/wyoming",
             "openai": "openai",
             "rapidmlx": "rapid-mlx",
+            "llamaswap": "llama-swap",
         }.get(provider, provider)
         lines.append(f"  endpoint   {endpoint}  [{tag}]")
         # Reachability
@@ -948,6 +1267,9 @@ def render_text(envelope: Dict[str, Any], *, verbose: bool = False) -> str:
         elif provider == "rapidmlx" and rec.get("rapidmlx"):
             lines.extend(render_rapidmlx(rec, verbose))
 
+        elif provider == "llamaswap" and rec.get("llamaswap"):
+            lines.extend(render_llamaswap(rec, verbose))
+
         lines.append("")  # blank line between blocks
     return "\n".join(lines).rstrip() + "\n"
 
@@ -957,10 +1279,10 @@ def render_text(envelope: Dict[str, Any], *, verbose: bool = False) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="llm_fleet_monitor.py", description="Probe a fleet of LLM/voice endpoints and report status.")
-    p.add_argument("hosts_csv", help="Path to hosts CSV with columns: sort,hostname,description,endpoint,ollama,whisper,piper,openai")
+    p.add_argument("hosts_csv", help="Path to hosts CSV with columns: sort,hostname,description,endpoint,kind")
     p.add_argument("--timeout", type=float, default=3.0, help="Per-endpoint connect+read timeout in seconds (default 3.0)")
-    p.add_argument("--json", dest="as_json", action="store_true", help="Emit the JSON envelope (schema_version=3) to stdout; silently ignores --verbose")
-    p.add_argument("--verbose", action="store_true", help="Text view only: show full Whisper/Piper/OpenAI details; ignored with --json")
+    p.add_argument("--json", dest="as_json", action="store_true", help="Emit the JSON envelope (schema_version=5) to stdout; silently ignores --verbose")
+    p.add_argument("--verbose", action="store_true", help="Text view only: show full model and voice lists; ignored with --json")
     p.add_argument("--fail-on-unreachable", action="store_true", help="Exit 1 if any endpoint is unreachable")
 
     args = p.parse_args(argv)
