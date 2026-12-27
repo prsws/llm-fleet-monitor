@@ -14,10 +14,13 @@ Routes:
   GET /fragment/hosts    Cards fragment only (for HTMX polling); 304 if unchanged
   GET /fragment/checked  "Checked 16:30:05" line, polled separately
   GET /status.json       Cached envelope as JSON
+  GET /hosts             The host list, with a form to add or (?edit=ID) change one
+  POST /hosts/save       Add or change a host, then back to /hosts
+  POST /hosts/delete     Remove a host, then back to /hosts
 
 Flags:
   --fixture            Serve HERE/sample.json instead of probing (dev fixture)
-  --csv PATH           Override CSV (default HERE/llm-fleet.csv)
+  --db PATH            Host list database (default HERE/llm-fleet.db; created if missing)
   --port N             Override port (default 8766)
   --host ADDR          Address to bind (default 127.0.0.1; 0.0.0.0 = whole LAN, no login)
   --title TEXT         Page title and heading (default "LLM Fleet Monitor")
@@ -32,21 +35,26 @@ import argparse
 import importlib.util
 import json
 import signal
+import sqlite3
 import sys
 import threading
 import time
+from contextlib import closing
 from datetime import datetime, timedelta
 from hashlib import sha256
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qs, urlsplit
 
 
 # ------------------------- Config -------------------------
 
+VERSION = "2.1"         # same as __version__ in the probe
+
 HERE = Path(__file__).resolve().parent
-DEFAULT_CSV = HERE / "llm-fleet.csv"
+DEFAULT_DB = HERE / "llm-fleet.db"
 PROBE_PATH = HERE / "llm-fleet-monitor.py"
 FIXTURE_JSON = HERE / "sample.json"
 
@@ -54,6 +62,7 @@ HOST = "127.0.0.1"      # default for --host; 0.0.0.0 for external access (unsec
 DEFAULT_PORT = 8766
 DEFAULT_TITLE = "LLM Fleet Monitor"
 REFRESH_SECONDS = 10
+MAX_FORM_BYTES = 64 * 1024
 
 # Local files the page needs: route -> (file next to this script, content type).
 STATIC_FILES = {
@@ -80,13 +89,75 @@ def import_probe_module(path: Path):
     return mod
 
 
+# ------------------------- Host list -------------------------
+
+# Set by main(). HOSTS_DB stays None with --fixture: there is no list to edit then.
+HOSTS_DB: Optional[Path] = None
+PROBE: Any = None               # the probe module; its make_row() checks every entry
+
+# Wakes the probe thread, so an edited list is checked at once.
+_list_changed = threading.Event()
+
+_HOSTS_TABLE = """
+CREATE TABLE IF NOT EXISTS hosts (
+    id INTEGER PRIMARY KEY,
+    sort INTEGER NOT NULL,
+    hostname TEXT NOT NULL,
+    description TEXT NOT NULL,
+    endpoint TEXT NOT NULL COLLATE NOCASE,
+    kind TEXT NOT NULL,
+    UNIQUE (endpoint, kind)
+)"""
+
+
+def open_hosts(path: Path) -> sqlite3.Connection:
+    """Open the list, creating it empty if it isn't there. The caller closes it."""
+    conn = sqlite3.connect(str(path))
+    try:
+        conn.execute(_HOSTS_TABLE)
+    except sqlite3.Error:
+        conn.close()
+        raise
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def list_hosts(path: Path) -> List[Dict[str, Any]]:
+    with closing(open_hosts(path)) as conn:
+        return [dict(r) for r in conn.execute("SELECT * FROM hosts ORDER BY sort, endpoint")]
+
+
+def save_host(path: Path, host_id: Optional[int], fields: Dict[str, str]) -> None:
+    """Add a host, or change the one with this ID. ValueError says what is wrong."""
+    row = PROBE.make_row(fields)
+    values = (row.sort, row.hostname, row.description, row.endpoint, row.provider)
+    try:
+        with closing(open_hosts(path)) as conn, conn:
+            if host_id is None:
+                conn.execute("INSERT INTO hosts (sort, hostname, description, endpoint, kind) VALUES (?, ?, ?, ?, ?)", values)
+            elif not conn.execute("UPDATE hosts SET sort = ?, hostname = ?, description = ?, endpoint = ?, kind = ? "
+                                  "WHERE id = ?", values + (host_id,)).rowcount:
+                raise ValueError("this host is no longer in the list")
+    except sqlite3.IntegrityError:
+        raise ValueError(f"{row.endpoint} is already in the list as {KIND_NAMES[row.provider]}") from None
+    except OverflowError:
+        raise ValueError("the sort number is too large") from None
+    _list_changed.set()
+
+
+def delete_host(path: Path, host_id: int) -> None:
+    with closing(open_hosts(path)) as conn, conn:
+        conn.execute("DELETE FROM hosts WHERE id = ?", (host_id,))
+    _list_changed.set()
+
+
 # ------------------------- Cache -------------------------
 
 _cache_lock = threading.RLock()
 _cached_envelope: Dict[str, Any] = {"schema_version": 5, "probed_at": None, "results": []}
 
 
-# Why the last sweep produced nothing (e.g. the CSV broke), or None. The cached
+# Why the last sweep produced nothing (e.g. the host list can't be read), or None. The cached
 # envelope is then the last good one, and the page says so.
 _sweep_error: Optional[str] = None
 
@@ -945,7 +1016,7 @@ def render_cards(env: Dict[str, Any], sweep_error: Optional[str] = None) -> Tupl
                 else f'<div class="machines">{wide or side}</div>')
         inner = _render_summary(groups) + _render_notices(env, groups, sweep_error) + body
     else:
-        inner = _render_notices(env, [], sweep_error) + "<p>No hosts to display.</p>"
+        inner = _render_notices(env, [], sweep_error) + '<p>No hosts to display. <a href="/hosts">Add a host</a></p>'
     basis = json.dumps([envelope_ptag(env), env.get("warnings") or [], sweep_error, clock.phrases])
     tag = sha256(basis.encode("utf-8")).hexdigest()
     return tag, f'<div id="host-cards">{inner}</div>'
@@ -1006,7 +1077,7 @@ COMMENTED OUT ON PURPOSE BY JOSE 20260630 - replace htmx4 cdn with local downloa
     <main class=\"container\">
       <div class=\"page-head\">
         <h1 class=\"page-title\">{title}</h1>
-        <small id=\"checked\" hx-get=\"/fragment/checked\" hx-trigger=\"every {REFRESH_SECONDS}s\">{render_checked(env)}</small>
+        <small><a href=\"/hosts\">Manage hosts</a> · <span id=\"checked\" hx-get=\"/fragment/checked\" hx-trigger=\"every {REFRESH_SECONDS}s\">{render_checked(env)}</span></small>
       </div>
       <div id=\"cards-root\"
            hx-ptag=\"{tag}\"
@@ -1017,12 +1088,96 @@ COMMENTED OUT ON PURPOSE BY JOSE 20260630 - replace htmx4 cdn with local downloa
         {fragment}
       </div>
       <div id=\"scan-indicator\" aria-live=\"off\"><span class=\"dot\" aria-hidden=\"true\"></span> <small>scanning…</small></div>
-      <p><small>Polling every {REFRESH_SECONDS}s. Powered by Python, HTMX4 & PicoCSS.</small></p>
+      <p><small>Polling every {REFRESH_SECONDS}s. Powered by Python, HTMX4 & PicoCSS. v{VERSION}</small></p>
     </main>
   </body>
  </html>
 """
     return page
+
+
+def _kind_label(kind: str) -> str:
+    name = KIND_NAMES.get(kind, kind)
+    return f"{name} ({kind.capitalize()})" if kind in ("whisper", "piper") else name
+
+
+def render_hosts_page(hosts: List[Dict[str, Any]], form: Optional[Dict[str, Any]] = None,
+                      error: Optional[str] = None, editable: bool = True) -> str:
+    """The host list and its form. `form` holds the values to show: a host being
+    edited (it has an `id`), or what was just sent and refused.
+
+    Plain HTML forms, no htmx: nothing here refreshes, so nothing typed is lost.
+    """
+    if form is None:
+        form = {"sort": max((h["sort"] for h in hosts), default=0) + 10}
+    editing = form.get("id") is not None
+
+    def value(key: str) -> str:
+        return html_escape("" if form.get(key) is None else form[key])
+
+    rows = []
+    for h in hosts:
+        what = f"{h['hostname']} · {_kind_label(h['kind'])} ({h['endpoint']})"
+        current = ' aria-current="true"' if editing and str(form["id"]) == str(h["id"]) else ""
+        rows.append(
+            f'<tr{current}>'
+            f'<td>{h["sort"]}</td><td><strong>{html_escape(h["hostname"])}</strong>'
+            f'<br><small>{html_escape(h["description"])}</small></td>'
+            f'<td>{html_escape(h["endpoint"])}</td><td>{html_escape(_kind_label(h["kind"]))}</td>'
+            f'<td><div class="row-actions"><a href="/hosts?edit={h["id"]}" aria-label="Edit {html_escape(what)}">Edit</a>'
+            f'<form method="post" action="/hosts/delete" data-ask="Delete {html_escape(what)}?" '
+            f'onsubmit="return confirm(this.dataset.ask)"><input type="hidden" name="id" value="{h["id"]}">'
+            f'<button class="outline secondary" aria-label="Delete {html_escape(what)}">Delete</button></form></div></td></tr>')
+    table = ('<div class="overflow-auto"><table class="host-list"><thead><tr><th>Sort</th><th>Host</th><th>Endpoint</th>'
+             f'<th>Kind</th><th></th></tr></thead><tbody>{"".join(rows)}</tbody></table></div>'
+             if rows else "<p>The list is empty. Add the first host below.</p>")
+    chosen = str(form.get("kind") or "")
+    options = "".join(f'<option value="{k}"{" selected" if k == chosen else ""}>{html_escape(_kind_label(k))}</option>'
+                      for k in KIND_NAMES)
+    id_field = f'<input type="hidden" name="id" value="{value("id")}">' if editing else ""
+    cancel = ' <a href="/hosts">Cancel</a>' if editing else ""
+    form_html = f"""
+      <article class="host-form">
+        <h2>{"Edit host" if editing else "Add a host"}</h2>
+        <form method="post" action="/hosts/save">{id_field}
+          <div class="grid">
+            <label>Hostname <input name="hostname" value="{value("hostname")}" required placeholder="studio">
+              <small>A label. Services at one address share a card.</small></label>
+            <label>Endpoint <input name="endpoint" value="{value("endpoint")}" required placeholder="192.0.2.10:11434" autocapitalize="off" spellcheck="false">
+              <small>host:port, without http://</small></label>
+          </div>
+          <div class="grid">
+            <label>Kind <select name="kind" required><option value="">Choose…</option>{options}</select></label>
+            <label>Sort <input name="sort" type="number" step="1" value="{value("sort")}" required>
+              <small>Lower numbers come first.</small></label>
+          </div>
+          <label>Description <input name="description" value="{value("description")}"></label>
+          <button>{"Save" if editing else "Add host"}</button>{cancel}
+        </form>
+      </article>"""
+    body = table + form_html if editable else "<p>There is no host list to edit: this is the sample data of --fixture.</p>"
+    notice = _notice("bad", "Nothing was changed", html_escape(error)) if error else ""
+    title = html_escape(PAGE_TITLE)
+    return f"""<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Hosts · {title}</title>
+    <link rel="stylesheet" href="/pico.min.css">
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body>
+    <main class="container">
+      <div class="page-head">
+        <h1 class="page-title">Hosts</h1>
+        <small><a href="/">Back to {title}</a></small>
+      </div>
+      {notice}{body}
+    </main>
+  </body>
+</html>
+"""
 
 
 def html_escape(s: Any) -> str:
@@ -1053,7 +1208,7 @@ def _cards_for_poll() -> Tuple[str, str]:
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "LLMFleetGUI/1.0"
+    server_version = f"LLMFleetGUI/{VERSION}"
 
     def do_GET(self) -> None:  # noqa: N802
         try:
@@ -1072,6 +1227,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._send_html(HTTPStatus.OK, render_checked(get_envelope()))
             elif self.path == "/status.json":
                 self._send(HTTPStatus.OK, json.dumps(get_envelope()).encode("utf-8"), "application/json; charset=utf-8")
+            elif self.path.partition("?")[0] == "/hosts":
+                self._get_hosts()
             elif self.path in STATIC_FILES:
                 name, content_type = STATIC_FILES[self.path]
                 self._send(HTTPStatus.OK, (HERE / name).read_bytes(), content_type)
@@ -1088,6 +1245,64 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             # Convert unexpected errors into an intentional HTML error page (never raw traceback)
             self._send_html(HTTPStatus.INTERNAL_SERVER_ERROR, f"<h3>Server error</h3><p>{html_escape(e)}</p>")
+
+    def do_POST(self) -> None:  # noqa: N802
+        try:
+            length = self.headers.get("Content-Length") or ""
+            if not length.isdigit() or int(length) > MAX_FORM_BYTES:
+                self._send_html(HTTPStatus.BAD_REQUEST, "<h3>Bad request</h3>")
+                return
+            raw = self.rfile.read(int(length))
+            if not self._from_this_site():
+                self._send_html(HTTPStatus.FORBIDDEN, "<h3>Forbidden</h3><p>This form was sent from another site.</p>")
+            elif HOSTS_DB is None or self.path not in ("/hosts/save", "/hosts/delete"):
+                self._send_html(HTTPStatus.NOT_FOUND, "<h3>Not Found</h3>")
+            else:
+                sent = parse_qs(raw.decode("utf-8", "replace"), keep_blank_values=True)
+                self._change_hosts(HOSTS_DB, {k: v[0] for k, v in sent.items()})
+        except Exception as e:
+            self._send_html(HTTPStatus.INTERNAL_SERVER_ERROR, f"<h3>Server error</h3><p>{html_escape(e)}</p>")
+
+    def _from_this_site(self) -> bool:
+        """There is no login, so at least don't let other sites post here through
+        the browser of someone who can reach this page. Browsers send one of these
+        headers with every such form; curl sends neither and is let through."""
+        site = self.headers.get("Sec-Fetch-Site")
+        if site:
+            return site in ("same-origin", "none")
+        origin = self.headers.get("Origin")
+        return origin is None or urlsplit(origin).netloc == self.headers.get("Host")
+
+    def _get_hosts(self) -> None:
+        if HOSTS_DB is None:
+            self._send_html(HTTPStatus.OK, render_hosts_page([], editable=False))
+            return
+        hosts = list_hosts(HOSTS_DB)
+        wanted = parse_qs(urlsplit(self.path).query).get("edit", [None])[0]
+        form = next((h for h in hosts if str(h["id"]) == wanted), None)
+        if wanted and not form:
+            self._send_html(HTTPStatus.NOT_FOUND, render_hosts_page(hosts, error="This host is no longer in the list."))
+            return
+        self._send_html(HTTPStatus.OK, render_hosts_page(hosts, form))
+
+    def _change_hosts(self, db: Path, fields: Dict[str, str]) -> None:
+        host_id = fields.get("id")
+        try:
+            if host_id is not None and not (host_id.isascii() and host_id.isdigit() and len(host_id) < 19):
+                raise ValueError("this host is no longer in the list")
+            if self.path == "/hosts/save":
+                save_host(db, int(host_id) if host_id else None, fields)
+            elif host_id:
+                delete_host(db, int(host_id))
+        except (ValueError, sqlite3.Error) as e:
+            # Show the form again with what was typed.
+            form = fields if self.path == "/hosts/save" else None
+            self._send_html(HTTPStatus.BAD_REQUEST, render_hosts_page(list_hosts(db), form, str(e)))
+            return
+        self.send_response(HTTPStatus.SEE_OTHER)
+        self.send_header("Location", "/hosts")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def log_message(self, format: str, *args) -> None:  # noqa: A003
         # Keep logs quiet unless explicitly needed
@@ -1109,7 +1324,7 @@ class Handler(BaseHTTPRequestHandler):
 
 # ------------------------- Background Probe -------------------------
 
-def _probe_once_with(mod, csv_path: Path, timeout: float = 3.0,
+def _probe_once_with(mod, hosts_path: Path, timeout: float = 3.0,
                      previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     # We call probe_fleet() — the importable function we added.
     # Function name used: probe_fleet
@@ -1119,27 +1334,28 @@ def _probe_once_with(mod, csv_path: Path, timeout: float = 3.0,
         rows_fn = getattr(mod, "read_rows", None)
         run_fn = getattr(mod, "run_probe", None)
         if callable(rows_fn) and callable(run_fn):
-            rows, _warns = rows_fn(str(csv_path))
+            rows, _warns = rows_fn(str(hosts_path))
             return run_fn(rows, timeout=float(timeout))
         raise RuntimeError("probe module does not expose required API")
     extra = {"previous": previous} if previous else {}
-    return func(str(csv_path), timeout=float(timeout), **extra)
+    return func(str(hosts_path), timeout=float(timeout), **extra)
 
 
-def start_probe_thread(mod, csv_path: Path, stop_evt: threading.Event) -> None:
+def start_probe_thread(mod, hosts_path: Path, stop_evt: threading.Event) -> None:
     def loop() -> None:
         while not stop_evt.is_set():
+            _list_changed.clear()       # before reading the list, so no change is missed
             try:
-                env = _probe_once_with(mod, csv_path, previous=get_envelope())
+                env = _probe_once_with(mod, hosts_path, previous=get_envelope())
                 set_envelope(env)
                 set_sweep_error(None)
             except Exception as e:
                 # On error, keep previous envelope and try again later
                 set_sweep_error(str(e))
                 sys.stderr.write(f"probe error: {e}\n")
-            # Sleep in small slices to react faster to shutdown
+            # Sleep in small slices to react faster to shutdown and to a changed list
             for _ in range(int(REFRESH_SECONDS * 10)):
-                if stop_evt.is_set():
+                if stop_evt.is_set() or _list_changed.is_set():
                     break
                 time.sleep(0.1)
 
@@ -1152,15 +1368,17 @@ def start_probe_thread(mod, csv_path: Path, stop_evt: threading.Event) -> None:
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(description="LLM Fleet Monitor — tiny stdlib GUI")
     p.add_argument("--fixture", action="store_true", help="Serve HERE/sample.json instead of probing")
-    p.add_argument("--csv", type=str, default=str(DEFAULT_CSV), help="Path to llm-fleet.csv (default: HERE/llm-fleet.csv)")
+    p.add_argument("--db", type=str, default=str(DEFAULT_DB), help="Host list database, edited at /hosts (default: HERE/llm-fleet.db; created if missing)")
     p.add_argument("--port", type=int, default=DEFAULT_PORT, help="Port to bind (default 8766)")
     p.add_argument("--host", type=str, default=HOST, help=f"Address to bind (default {HOST}). 0.0.0.0 opens it to the whole network, without a login")
     p.add_argument("--title", type=str, default=DEFAULT_TITLE, help=f"Page title and heading (default: {DEFAULT_TITLE})")
+    p.add_argument("--version", action="version", version=f"LLM Fleet Monitor {VERSION}")
     args = p.parse_args(argv)
-    global PAGE_TITLE
+    global PAGE_TITLE, HOSTS_DB, PROBE
     PAGE_TITLE = args.title
+    HOSTS_DB = None
 
-    csv_path = Path(args.csv).resolve()
+    hosts_path = Path(args.db).resolve()
 
     if args.fixture:
         # Fixture mode: serve sample.json (or an empty envelope fallback)
@@ -1173,9 +1391,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         set_envelope(env)
         mod = None
     else:
-        # Enforce CSV presence at the resolved path (one-line message, no traceback)
-        if not csv_path.exists():
-            print(f"CSV not found: {csv_path}")
+        # Create the list if needed (one-line message on failure, no traceback)
+        try:
+            open_hosts(hosts_path).close()
+        except sqlite3.Error as e:
+            print(f"cannot open the host list {hosts_path}: {e}")
             return 2
         # Import probe by absolute path
         try:
@@ -1183,9 +1403,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         except Exception as e:
             print(f"failed to import probe: {PROBE_PATH} — {e}")
             return 2
+        HOSTS_DB, PROBE = hosts_path, mod
         # Initial probe before serving so first page isn't empty
         try:
-            env = _probe_once_with(mod, csv_path)
+            env = _probe_once_with(mod, hosts_path)
             set_envelope(env)
         except Exception as e:
             # Don't crash the server on initial failure; show zero-state page
@@ -1196,7 +1417,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     # Start background refresher if not in fixture mode
     stop_evt = threading.Event()
     if not args.fixture and mod is not None:
-        start_probe_thread(mod, csv_path, stop_evt)
+        start_probe_thread(mod, hosts_path, stop_evt)
 
     # HTTP server
     srv = ThreadingHTTPServer((args.host, int(args.port)), Handler)

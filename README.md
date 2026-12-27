@@ -2,7 +2,7 @@
 
 A small, dependency-free tool that answers one question at a glance: **which of my local AI inference hosts are running what, right now?**
 
-Point it at a list of hosts and it reports, per host:
+Give it a list of hosts and it reports, per host:
 
 - **Ollama** — version, currently-loaded models with their keep-alive countdown and GPU-vs-CPU residency (it flags models that have *spilled* to CPU), and the downloaded-model inventory.
 - **Whisper / Piper** (Wyoming protocol speech services) — program, version, and a summary of available models / voices and languages.
@@ -14,7 +14,7 @@ Point it at a list of hosts and it reports, per host:
 It ships as two pieces:
 
 1. **`llm-fleet-monitor.py`** — the probe. A command-line tool that sweeps the fleet and prints a readable report (or JSON).
-2. **`gui.py`** — an optional tiny web dashboard that polls the probe and renders live host cards in the browser.
+2. **`gui.py`** — an optional tiny web dashboard that polls the probe and renders live host cards in the browser. You add, change and remove its hosts on its own **Hosts** page.
 
 Both are **pure Python standard library** — no `pip install`, no frameworks.
 
@@ -35,23 +35,25 @@ The web dashboard needs no internet access either: [Pico.css](https://picocss.co
 git clone https://github.com/prsws/llm-fleet-monitor.git
 cd llm-fleet-monitor
 
-# 1. Create your host list (see "The host list" below)
-cp example.llm-fleet.csv llm-fleet.csv
-nano llm-fleet.csv
-
-# 2. Run the probe — one-shot readable report
-python3 llm-fleet-monitor.py llm-fleet.csv
-
-# 3. (Optional) Run the live web dashboard
+# Live web dashboard: open http://127.0.0.1:8766 and add your hosts under "Manage hosts"
 python3 gui.py
-# then open http://127.0.0.1:8766
+
+# One-shot report in the terminal, for the same hosts
+python3 llm-fleet-monitor.py llm-fleet.db
 ```
 
 ---
 
-## The host list (CSV)
+## The host list
 
-Both tools read a CSV with a header row. **One row = one endpoint = one service.**
+**One entry = one endpoint = one service.** There are two ways to keep the list:
+
+- **The dashboard's own list.** It is a SQLite file, `llm-fleet.db`, created empty next to `gui.py` on the first start. Edit it on the dashboard's Hosts page (`/hosts`); a change is checked at once. The same endpoint can't be listed twice with the same kind.
+- **A CSV file**, for using the command-line probe without the dashboard.
+
+The probe reads either one. The dashboard reads only its own list: it does not read, import or export CSV files.
+
+Both have the same fields. As a CSV, with a header row:
 
 ```csv
 sort,hostname,description,endpoint,kind
@@ -68,32 +70,33 @@ sort,hostname,description,endpoint,kind
 | `sort`        | Integer display/order key. Required, must not be empty. Rows are ordered by `sort`; ties are broken by `endpoint`. |
 | `hostname`    | A free-text label for the row. Not used for ordering or uniqueness — see `sort` and `endpoint`. The dashboard puts rows with the same address on one card, titled with the first row's hostname. |
 | `description` | A short sentence describing the check. Quote it if it contains commas.  |
-| `endpoint`    | `host:port` for this one service. Host may be an IP or DNS name; the port is required. |
+| `endpoint`    | `host:port` for this one service, without `http://`. Host may be an IP or DNS name; the port is required (1 to 65535). |
 | `kind`        | What answers there: `llama-swap`, `ollama`, `openai` (any OpenAI-compatible server, e.g. llama.cpp), `rapid-mlx`, `whisper` or `piper` (Wyoming speech services). Case, hyphens and underscores don't matter. |
 
-Rules:
+Rules (the Hosts page refuses such entries instead of skipping them):
 
 - `sort` is required and must be an integer. Rows with a missing or non-integer `sort` are skipped with a warning.
-- Rows with a missing or unknown `kind` are skipped with a warning.
-- **Older lists still work.** Before schema version 5 the kind was one true/false column per provider (`ollama,whisper,piper,openai` and optionally `rapidmlx`), with exactly one `true` per row. There is no such column for llama-swap: to monitor it, switch the list to `kind`. A list can have both; a filled-in `kind` wins.
+- Rows with a missing or unknown `kind`, or a bad `endpoint`, are skipped with a warning.
+- **Older CSV lists still work.** Before schema version 5 the kind was one true/false column per provider (`ollama,whisper,piper,openai` and optionally `rapidmlx`), with exactly one `true` per row. There is no such column for llama-swap: to monitor it, switch the list to `kind`. A list can have both; a filled-in `kind` wins.
 
-> **Heads up — don't commit your real host list.** A populated `llm-fleet.csv` is a map of your internal network (IPs, hostnames, which boxes run inference). Keep it out of version control. Ship/commit only a sanitized `example.llm-fleet.csv` with dummy values, and add `llm-fleet.csv` to your `.gitignore`.
+> **Heads up — don't commit your real host list.** A populated `llm-fleet.csv` or `llm-fleet.db` is a map of your internal network (IPs, hostnames, which boxes run inference). Keep it out of version control. Ship/commit only a sanitized `example.llm-fleet.csv` with dummy values, and keep both files in your `.gitignore` (they are in this repo's).
 
 ---
 
 ## Usage — the probe (CLI)
 
 ```
-python3 llm-fleet-monitor.py HOSTS_CSV [--timeout SECONDS] [--json] [--verbose] [--fail-on-unreachable]
+python3 llm-fleet-monitor.py HOSTS [--timeout SECONDS] [--json] [--verbose] [--fail-on-unreachable]
 ```
 
 | Flag                     | Effect                                                                                  |
 |--------------------------|-------------------------------------------------------------------------------------------|
-| `HOSTS_CSV`              | Path to the host-list CSV (required).                                                    |
+| `HOSTS`                  | Path to the host list: a CSV, or the dashboard's `llm-fleet.db` (required).              |
 | `--timeout SECONDS`      | Per-endpoint connect+read timeout. Default `3.0`.                                        |
 | `--json`                 | Emit the JSON envelope (`schema_version: 5`) to stdout instead of text. Ignores `--verbose`. |
 | `--verbose`              | Text mode only: expand the full model and voice lists instead of a count. |
 | `--fail-on-unreachable`  | Exit with code `1` if any endpoint was unreachable (useful for cron / monitoring).      |
+| `--version`              | Print the version and exit.                                                              |
 
 The probe runs all endpoints **concurrently**, with a per-endpoint timeout, and one dead host never aborts the sweep — unreachable hosts are reported, not fatal.
 
@@ -103,7 +106,7 @@ The probe runs all endpoints **concurrently**, with a per-endpoint timeout, and 
 |------|---------------------------------------------------------------------|
 | `0`  | Ran and produced a report. (This is the default even if some hosts are down — reporting a down host is success.) |
 | `1`  | Only with `--fail-on-unreachable`: at least one endpoint was unreachable. |
-| `2`  | The tool itself couldn't run — CSV missing/unreadable, etc.         |
+| `2`  | The tool itself couldn't run — host list missing/unreadable, etc.         |
 
 ### Example output (text)
 
@@ -145,16 +148,17 @@ Version 4 added the `rapidmlx` block. Version 3 added `openai` and the `auth` er
 ## Usage — the web dashboard (optional)
 
 ```
-python3 gui.py [--fixture] [--csv PATH] [--port N]
+python3 gui.py [--fixture] [--db PATH] [--port N] [--host ADDR] [--title TEXT]
 ```
 
 | Flag           | Effect                                                                          |
 |----------------|-----------------------------------------------------------------------------------|
 | `--fixture`    | Serve a captured `sample.json` instead of probing live hosts (handy for trying the UI, or development with no hosts up). |
-| `--csv PATH`   | Use a specific host list. Default: `llm-fleet.csv` next to the script.           |
+| `--db PATH`    | Use a specific host list. Default: `llm-fleet.db` next to the script. Created empty if missing. |
 | `--port N`     | Port to bind. Default `8766`.                                                    |
 | `--host ADDR`  | Address to bind. Default `127.0.0.1` (this machine only). `0.0.0.0` opens it to your whole network, **without a login**. |
 | `--title TEXT` | Page title and heading. Default `LLM Fleet Monitor`.                             |
+| `--version`    | Print the version and exit.                                                      |
 
 It serves these routes:
 
@@ -164,8 +168,10 @@ It serves these routes:
 | `GET /fragment/hosts` | Just the cards fragment (what the page polls every 10 s). Answers `304` when the page already shows it. |
 | `GET /fragment/checked` | The "Checked 16:30:05" line. |
 | `GET /status.json` | The raw JSON envelope (the same machine-readable contract as the probe's `--json`). |
+| `GET /hosts` | The host list and its form; `?edit=ID` opens one entry. |
+| `POST /hosts/save`, `POST /hosts/delete` | What that form sends. Refused if it comes from another website. |
 
-How it works: a background thread re-runs the probe every 10 seconds and caches the result in memory; the HTTP handlers only ever read that cache, so a slow or dead host can't hang the page. The browser polls the fragment via HTMX and only repaints when the data actually changes. Nothing is stored: the 24-hour request history is llama-swap's own.
+How it works: a background thread re-runs the probe every 10 seconds and caches the result in memory; the dashboard only ever reads that cache, so a slow or dead host can't hang the page. The browser polls the fragment via HTMX and only repaints when the data actually changes. Only the host list is stored, never results: the 24-hour request history is llama-swap's own.
 
 Problems with the host list show on the page too: skipped rows are listed, and if a check fails altogether the page keeps the last good results and says it is not updating. A server error doesn't clear an open page either: the cards stay, and the "Checked" line says they are not updating.
 
@@ -188,7 +194,8 @@ To add a provider, add a `kind` and a probe — the one-service-per-row shape st
 ## Notes & known rough edges
 
 - **htmx and Pico.css are vendored, not loaded from a CDN**, so the page works offline and never changes under you. `htmax.js` and `hx-ptag.js` are the unmodified files from htmx 4.0.2 (`dist/htmax.js`, `dist/ext/hx-ptag.js`); `pico.min.css` is Pico 2.1.1. To update, replace the files — don't edit them. `hx-ptag.js` is what lets the server answer "nothing changed"; `htmax.js` does not include it.
-- The dashboard is intentionally tiny and localhost-only by default. `--host 0.0.0.0` opens it to your network; it ships with no login.
+- The dashboard is intentionally tiny and localhost-only by default. `--host 0.0.0.0` opens it to your network; it ships with no login, so **anyone who can open the page can also change the host list**. The only guard is that other websites can't submit the form through your browser.
+- **Upgrading to 2.1:** `gui.py --csv` is gone. The dashboard starts with an empty list, so enter your hosts once on the Hosts page. An existing systemd service will not start until its unit gives it a place to write: see INSTALLATION.md, section 14.
 
 ---
 

@@ -3,13 +3,14 @@
 LLM Fleet Monitor — the probe
 
 Spec summary:
- - Reads a CSV of endpoints (one endpoint per row); the `kind` column says how to probe each.
+ - Reads a list of endpoints (one endpoint per row), from a CSV or from the dashboard's
+   database; the `kind` column says how to probe each.
  - Probes Ollama, OpenAI-compatible, rapid-mlx and llama-swap (HTTP) or Wyoming
    Whisper/Piper (TCP) concurrently with a per-endpoint timeout.
  - Builds JSON-shaped records; renders text, or JSON with --json.
  - Classifies errors; one bad host never aborts the sweep.
 
-Stdlib-only implementation (urllib, socket, csv, concurrent.futures, argparse, datetime, json).
+Stdlib-only implementation (urllib, socket, csv, sqlite3, concurrent.futures, argparse, datetime, json).
 """
 
 from __future__ import annotations
@@ -19,15 +20,21 @@ import csv
 import errno
 import json
 import socket
+import sqlite3
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple, Set
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional, Tuple, Set
 from urllib.error import URLError, HTTPError
 from urllib.parse import urlencode, urlsplit, urlunparse
 from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+
+__version__ = "2.1"      # the app's; gui.py has the same. Not the JSON's schema_version.
 
 
 # ------------------------- Utilities -------------------------
@@ -135,6 +142,10 @@ def parse_host_port(endpoint: str) -> Tuple[str, int]:
     host, sep, port = endpoint.rpartition(":")
     if not sep:
         raise ValueError(f"endpoint missing port: {endpoint}")
+    if not host or any(c in "/@?#" or c.isspace() for c in host):
+        raise ValueError("use host:port only, such as 192.0.2.10:11434")
+    if not (port.isascii() and port.isdigit() and len(port) <= 5 and 1 <= int(port) <= 65535):
+        raise ValueError("the port must be a number from 1 to 65535")
     return host, int(port)
 
 
@@ -962,7 +973,7 @@ def render_rapidmlx(rec: Dict[str, Any], verbose: bool) -> List[str]:
     return lines
 
 
-# ------------------------- CSV & Orchestration -------------------------
+# ------------------------- Host list & Orchestration -------------------------
 
 
 @dataclass
@@ -989,7 +1000,7 @@ def normalize_kind(value: Any) -> str:
 
 
 def _row_provider(r: Dict[str, Any]) -> str:
-    """The provider for one CSV row, or ValueError saying what is wrong."""
+    """The provider for one row, or ValueError saying what is wrong."""
     kind = normalize_kind(r.get("kind"))
     if kind:
         if kind not in KINDS:
@@ -1003,57 +1014,63 @@ def _row_provider(r: Dict[str, Any]) -> str:
     raise ValueError(f"expected exactly one provider flag true; got {true_flags or 'none'}")
 
 
-def read_rows(csv_path: str) -> Tuple[List[Row], List[str]]:
+def make_row(r: Dict[str, Any]) -> Row:
+    """One host-list entry, checked. ValueError says what is wrong with it.
+
+    The only place an entry is validated: CSV, database and the dashboard's form.
+    """
+    hostname = (r.get("hostname") or "").strip()
+    endpoint = (r.get("endpoint") or "").strip()
+    try:
+        sort = int(str(r.get("sort")).strip())
+    except ValueError:
+        raise ValueError(f"bad sort value '{r.get('sort')}'") from None
+    if not hostname or not endpoint:
+        raise ValueError("missing hostname or endpoint")
+    provider = _row_provider(r)
+    try:
+        parse_host_port(endpoint)
+    except ValueError as e:
+        raise ValueError(f"bad endpoint '{endpoint}': {e}") from None
+    return Row(sort=sort, hostname=hostname, description=(r.get("description") or "").strip(),
+               endpoint=endpoint, provider=provider)
+
+
+def _csv_entries(path: str) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    with open(path, newline='', encoding='utf-8') as f:
+        rdr = csv.DictReader(f)
+        columns = rdr.fieldnames or []
+        required = ["sort", "hostname", "description", "endpoint"]
+        if "kind" not in columns:
+            # An old-style list needs its flag columns; anything else needs `kind`.
+            old_style = any(c in columns for c in _FLAG_COLUMNS)
+            required += _FLAG_COLUMNS_REQUIRED if old_style else ["kind"]
+        missing = [c for c in required if c not in columns]
+        if missing:
+            raise ValueError(f"CSV missing required column(s): {', '.join(missing)}")
+        for i, r in enumerate(rdr, start=2):  # 1-based with header, so first row is line 2
+            yield f"line {i}", r
+
+
+def _db_entries(path: str) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """The dashboard's list (gui.py creates and edits it). Opened read-only."""
+    with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+        conn.row_factory = sqlite3.Row
+        for r in conn.execute("SELECT * FROM hosts ORDER BY sort, endpoint").fetchall():
+            yield f"host {r['id']}", dict(r)
+
+
+def read_rows(path: str) -> Tuple[List[Row], List[str]]:
+    """(rows, warnings) from a CSV, or from the dashboard's database."""
+    with open(path, "rb") as f:
+        is_db = f.read(16) == b"SQLite format 3\0"
     rows: List[Row] = []
     warnings: List[str] = []
-    try:
-        with open(csv_path, newline='', encoding='utf-8') as f:
-            rdr = csv.DictReader(f)
-            columns = rdr.fieldnames or []
-            required = ["sort", "hostname", "description", "endpoint"]
-            if "kind" not in columns:
-                # An old-style list needs its flag columns; anything else needs `kind`.
-                old_style = any(c in columns for c in _FLAG_COLUMNS)
-                required += _FLAG_COLUMNS_REQUIRED if old_style else ["kind"]
-            missing = [c for c in required if c not in columns]
-            if missing:
-                raise ValueError(f"CSV missing required column(s): {', '.join(missing)}")
-            for i, r in enumerate(rdr, start=2):  # 1-based with header, so first row is line 2
-                try:
-                    hostname = (r.get("hostname") or "").strip()
-                    endpoint = (r.get("endpoint") or "").strip()
-                    # Parse sort after hostname is available for better warnings
-                    sort_raw = r.get("sort")
-                    try:
-                        sort = int((sort_raw or "").strip())
-                    except ValueError:
-                        warnings.append(
-                            f"line {i} ({hostname or 'unknown'}): bad sort value '{sort_raw}' — skipping"
-                        )
-                        continue
-                    hostname = (r.get("hostname") or "").strip()
-                    description = (r.get("description") or "").strip()
-                    if not hostname or not endpoint:
-                        warnings.append(f"line {i}: missing hostname or endpoint — skipping")
-                        continue
-                    try:
-                        provider = _row_provider(r)
-                    except ValueError as e:
-                        warnings.append(f"line {i} ({hostname}): {e} — skipping")
-                        continue
-                    # Validate endpoint format early
-                    try:
-                        parse_host_port(endpoint)
-                    except Exception as e:
-                        warnings.append(f"line {i} ({hostname}): bad endpoint '{endpoint}': {e} — skipping")
-                        continue
-                    rows.append(Row(sort=sort, hostname=hostname, description=description, endpoint=endpoint, provider=provider))
-                except Exception as e:
-                    warnings.append(f"line {i}: error parsing row: {e} — skipping")
-    except FileNotFoundError:
-        raise
-    except Exception:
-        raise
+    for where, r in (_db_entries if is_db else _csv_entries)(path):
+        try:
+            rows.append(make_row(r))
+        except Exception as e:
+            warnings.append(f"{where} ({(r.get('hostname') or '').strip() or 'unknown'}): {e} — skipping")
     return rows, warnings
 
 
@@ -1158,10 +1175,11 @@ def run_probe(rows: List[Row], timeout: float, max_workers: int = 16,
 # ------------------------- Importable API -------------------------
 
 
-def probe_fleet(csv_path: str, *, timeout: float = 3.0, max_workers: int = 16,
+def probe_fleet(hosts_path: str, *, timeout: float = 3.0, max_workers: int = 16,
                 previous: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
-    Import-safe function that reads the CSV at csv_path and returns the envelope dict.
+    Import-safe function that reads the host list at hosts_path (CSV or
+    the dashboard's database) and returns the envelope dict.
 
     This is the single entry-point used by external importers (e.g. a GUI) and by the CLI
     to build the JSON envelope. Importing this module must have no side effects.
@@ -1169,7 +1187,7 @@ def probe_fleet(csv_path: str, *, timeout: float = 3.0, max_workers: int = 16,
     `previous` is the envelope from the last sweep, if the caller has one. It is
     only used to skip re-reading llama-swap history that has not changed.
     """
-    rows, warns = read_rows(csv_path)
+    rows, warns = read_rows(hosts_path)
     extra = {"previous": previous} if previous else {}
     env = run_probe(rows, timeout=timeout, max_workers=max_workers, **extra)
     env["warnings"] = warns
@@ -1341,7 +1359,8 @@ def render_text(envelope: Dict[str, Any], *, verbose: bool = False) -> str:
 
 def main(argv: Optional[List[str]] = None) -> int:
     p = argparse.ArgumentParser(prog="llm_fleet_monitor.py", description="Probe a fleet of LLM/voice endpoints and report status.")
-    p.add_argument("hosts_csv", help="Path to hosts CSV with columns: sort,hostname,description,endpoint,kind")
+    p.add_argument("hosts_csv", help="Path to hosts CSV with columns: sort,hostname,description,endpoint,kind; or the dashboard's database")
+    p.add_argument("--version", action="version", version=f"LLM Fleet Monitor {__version__}")
     p.add_argument("--timeout", type=float, default=3.0, help="Per-endpoint connect+read timeout in seconds (default 3.0)")
     p.add_argument("--json", dest="as_json", action="store_true", help="Emit the JSON envelope (schema_version=5) to stdout; silently ignores --verbose")
     p.add_argument("--verbose", action="store_true", help="Text view only: show full model and voice lists; ignored with --json")
@@ -1352,10 +1371,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     try:
         rows, warns = read_rows(args.hosts_csv)
     except FileNotFoundError:
-        print(f"error: CSV not found: {args.hosts_csv}", file=sys.stderr)
+        print(f"error: host list not found: {args.hosts_csv}", file=sys.stderr)
         return 2
     except Exception as e:
-        print(f"error: failed to read CSV: {e}", file=sys.stderr)
+        print(f"error: failed to read the host list: {e}", file=sys.stderr)
         return 2
 
     for w in warns:

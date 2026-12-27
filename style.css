@@ -163,6 +163,19 @@ small { color: var(--pico-muted-color); }
 .hour:nth-last-child(-n+6)::after { left: auto !important; right: 0; transform: none !important; }
 .chart-axis { display: flex; justify-content: space-between; margin-bottom: .4rem; }
 
+/* --- Hosts page --- */
+/* Long names wrap; the rest keeps its words whole, and a phone scrolls the table. */
+.host-list td { white-space: nowrap; }
+.host-list td:nth-child(2), .host-list td:nth-child(3) { white-space: normal; overflow-wrap: anywhere; min-width: 7rem; }
+.host-list tr[aria-current] td { background: var(--pico-code-background-color); }
+.row-actions { display: flex; align-items: center; justify-content: flex-end; gap: var(--gap); }
+.row-actions form { margin: 0; }
+.row-actions button { width: auto; margin: 0; padding: .2rem .6rem; font-size: .85rem; }
+.host-form { margin-top: var(--pico-spacing); }
+.host-form h2 { margin-bottom: var(--gap); }
+.host-form form { margin: 0; }
+.host-form button { width: auto; margin: 0 var(--gap) 0 0; }
+
 /* --- Attention --- */
 .alarm, .red-blink { font-weight: bold; color: var(--bad); }
 .red-blink { animation: smooth-blink 1.2s linear infinite; }
