@@ -126,7 +126,7 @@ Conventions
 - Pico.css variables in `style.css`; the only fixed colors are the few declared
   at its top. Check light and dark.
 - Docs live in `README.md` (public contract: host list format, flags, exit codes,
-  JSON schema) and `INSTALLATION.md` (LXC deployment). If your change alters
+  JSON schema) and `INSTALLATION.md` (Debian deployment: bare metal, VM or LXC). If your change alters
   behavior they describe, update them in the same change — doc drift is the
   most common defect in this repo's history.
 

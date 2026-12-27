@@ -195,7 +195,7 @@ To add a provider, add a `kind` and a probe — the one-service-per-row shape st
 
 - **htmx and Pico.css are vendored, not loaded from a CDN**, so the page works offline and never changes under you. `htmax.js` and `hx-ptag.js` are the unmodified files from htmx 4.0.2 (`dist/htmax.js`, `dist/ext/hx-ptag.js`); `pico.min.css` is Pico 2.1.1. To update, replace the files — don't edit them. `hx-ptag.js` is what lets the server answer "nothing changed"; `htmax.js` does not include it.
 - The dashboard is intentionally tiny and localhost-only by default. `--host 0.0.0.0` opens it to your network; it ships with no login, so **anyone who can open the page can also change the host list**. The only guard is that other websites can't submit the form through your browser.
-- **Upgrading from 2.0:** `gui.py --csv` is gone. The dashboard starts with an empty list, so enter your hosts once on the Hosts page. Under systemd the service also needs a place to write: see INSTALLATION.md, section 14.
+- **Upgrading to 2.1:** `gui.py --csv` is gone. The dashboard starts with an empty list, so enter your hosts once on the Hosts page. An existing systemd service will not start until its unit gives it a place to write: see INSTALLATION.md, section 14.
 
 ---
 
